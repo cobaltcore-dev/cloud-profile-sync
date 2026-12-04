@@ -116,6 +116,13 @@ type MachineImageUpdate struct {
 	// admission permits in-place OS updates on existing worker pools.
 	// +optional
 	MinVersionForUpdate *string `json:"minVersionForUpdate,omitempty"`
+
+	// UpdateStrategy is the update strategy to use for the machine image.
+	// Possible values are patch, minor, or major (default).
+	// When set, it overrides the updateStrategy defined in spec.cloudProfile.machineImages
+	// for this image. This is useful when the image is not listed in spec.cloudProfile.machineImages.
+	// +optional
+	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy `json:"updateStrategy,omitempty"`
 }
 
 // ImageFilter defines admission criteria for source images.

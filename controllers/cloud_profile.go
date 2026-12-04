@@ -203,6 +203,7 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		ImageName:           update.ImageName,
 		EnableCapabilities:  r.EnableCapabilities,
 		MinVersionForUpdate: update.MinVersionForUpdate,
+		UpdateStrategy:      update.UpdateStrategy,
 		Filter:              filter,
 	}
 
