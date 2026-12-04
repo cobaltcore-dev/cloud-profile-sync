@@ -56,12 +56,12 @@ func mergeCapabilityFlavor(existing []gardenerv1beta1.MachineImageFlavor, caps g
 // here will be written into capabilityFlavors.
 func allowedCapabilityValues(caps []gardenerv1beta1.CapabilityDefinition) map[string]map[string]struct{} {
 	allowed := make(map[string]map[string]struct{}, len(caps))
-	for _, cap := range caps {
-		vals := make(map[string]struct{}, len(cap.Values))
-		for _, v := range cap.Values {
+	for _, capDef := range caps {
+		vals := make(map[string]struct{}, len(capDef.Values))
+		for _, v := range capDef.Values {
 			vals[v] = struct{}{}
 		}
-		allowed[cap.Name] = vals
+		allowed[capDef.Name] = vals
 	}
 	return allowed
 }
