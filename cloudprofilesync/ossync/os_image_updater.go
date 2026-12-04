@@ -196,7 +196,9 @@ func (iu *ImageUpdater) Apply(
 		imageIndex = len(machineImages) - 1
 	}
 	image := &machineImages[imageIndex]
-	image.UpdateStrategy = iu.UpdateStrategy
+	if iu.UpdateStrategy != nil {
+		image.UpdateStrategy = iu.UpdateStrategy
+	}
 	existingVersions := make(map[string]int, len(image.Versions))
 	for idx, version := range image.Versions {
 		existingVersions[version.Version] = idx
