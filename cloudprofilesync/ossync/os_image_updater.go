@@ -116,6 +116,10 @@ type ImageUpdater struct {
 	ImageName           string
 	EnableCapabilities  bool
 	MinVersionForUpdate *string
+	// UpdateStrategy, when set, is applied to the machine image entry in the
+	// CloudProfile. It overrides any value already present for this image in the
+	// base spec (spec.cloudProfile.machineImages).
+	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy
 	// Filter, when set, removes source images (e.g. garbage-collected stale
 	// versions) after they are fetched. Nil means no filtering.
 	Filter VersionFilter
@@ -192,6 +196,7 @@ func (iu *ImageUpdater) Apply(
 		imageIndex = len(machineImages) - 1
 	}
 	image := &machineImages[imageIndex]
+	image.UpdateStrategy = iu.UpdateStrategy
 	existingVersions := make(map[string]int, len(image.Versions))
 	for idx, version := range image.Versions {
 		existingVersions[version.Version] = idx

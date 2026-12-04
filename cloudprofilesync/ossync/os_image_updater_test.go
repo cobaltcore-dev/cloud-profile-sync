@@ -830,5 +830,53 @@ var _ = Describe("ImageUpdater", func() {
 			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(1))
 			Expect(cpSpec.MachineImages[0].Versions[0].ExpirationDate).To(BeNil()) //nolint:staticcheck // legacy field; Lifecycle needs the VersionClassificationLifecycle feature gate
 		})
+
+		It("sets UpdateStrategy from the updater on a new image entry", func(ctx SpecContext) {
+			mockSource.images = []ossync.SourceImage{
+				{Version: "1.0.0", Architectures: []string{"amd64"}},
+			}
+			minor := gardencorev1beta1.UpdateStrategyMinor
+			updater := newUpdater()
+			updater.UpdateStrategy = &minor
+			var cpSpec gardencorev1beta1.CloudProfileSpec
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+			Expect(cpSpec.MachineImages[0].UpdateStrategy).To(Equal(&minor))
+		})
+
+		It("overrides UpdateStrategy from base spec with the updater value", func(ctx SpecContext) {
+			major := gardencorev1beta1.UpdateStrategyMajor
+			minor := gardencorev1beta1.UpdateStrategyMinor
+			mockSource.images = []ossync.SourceImage{
+				{Version: "2.0.0", Architectures: []string{"amd64"}},
+			}
+			cpSpec := gardencorev1beta1.CloudProfileSpec{
+				MachineImages: []gardencorev1beta1.MachineImage{
+					{Name: "test", UpdateStrategy: &major, Versions: []gardencorev1beta1.MachineImageVersion{
+						{Version: "1.0.0", Architectures: []string{"amd64"}},
+					}},
+				},
+			}
+			updater := newUpdater()
+			updater.UpdateStrategy = &minor
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+			Expect(cpSpec.MachineImages[0].UpdateStrategy).To(Equal(&minor))
+		})
+
+		It("preserves UpdateStrategy from base spec when updater has none set", func(ctx SpecContext) {
+			minor := gardencorev1beta1.UpdateStrategyMinor
+			mockSource.images = []ossync.SourceImage{
+				{Version: "2.0.0", Architectures: []string{"amd64"}},
+			}
+			cpSpec := gardencorev1beta1.CloudProfileSpec{
+				MachineImages: []gardencorev1beta1.MachineImage{
+					{Name: "test", UpdateStrategy: &minor, Versions: []gardencorev1beta1.MachineImageVersion{
+						{Version: "1.0.0", Architectures: []string{"amd64"}},
+					}},
+				},
+			}
+			updater := newUpdater()
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+			Expect(cpSpec.MachineImages[0].UpdateStrategy).To(Equal(&minor))
+		})
 	})
 })

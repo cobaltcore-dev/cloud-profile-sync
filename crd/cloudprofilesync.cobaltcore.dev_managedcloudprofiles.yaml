@@ -714,6 +714,13 @@ spec:
                         in-place update to this version can be performed. When set, Gardener
                         admission permits in-place OS updates on existing worker pools.
                       type: string
+                    updateStrategy:
+                      description: |-
+                        UpdateStrategy is the update strategy to use for the machine image.
+                        Possible values are patch, minor, or major (default).
+                        When set, it overrides the updateStrategy defined in spec.cloudProfile.machineImages
+                        for this image.
+                      type: string
                     provider:
                       description: Provider contains configuration for a provider
                         for machine images.
