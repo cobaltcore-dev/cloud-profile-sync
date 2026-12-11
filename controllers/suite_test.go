@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
 	"github.com/cobaltcore-dev/cloud-profile-sync/controllers"
@@ -77,6 +78,9 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 
 	k8sManager, err = ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme.Scheme,
+		// Metrics are not needed in tests; binding :8080 collides with a
+		// locally running operator.
+		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).To(Succeed())
 

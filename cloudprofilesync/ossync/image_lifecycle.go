@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: 2025 SAP SE or an SAP affiliate company
+// SPDX-License-Identifier: Apache-2.0
+
+package ossync
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/blang/semver/v4"
+	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
+	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
+	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/gc"
+)
+
+// ImageLifecycle applies the version classification pipeline to the source
+// images fetched for a single machine image before they are written into the CloudProfile.
+type ImageLifecycle struct {
+	// Log receives lifecycle decisions (force-deprecations, skipped patterns,
+	// fully excluded images). A zero Logger discards output.
+	Log logr.Logger
+	// Config holds the blocklist / allowlist for this image.
+	Config *v1alpha1.MachineImageConfig
+	// ImageName is the machine image this lifecycle applies to (for logging).
+	ImageName string
+	// Referenced is the set of versions referenced by a Shoot, in normalized
+	// SourceImage.Version space (as returned by referencedVersions). An excluded
+	// version in this set is deprecated rather than dropped. Keys are matched
+	// against both Version and CleanVersion.
+	Referenced map[string]struct{}
+	// Now is the timestamp stamped as the expiration date on force-deprecated
+	// versions. Injected so the behavior is deterministic in tests.
+	Now time.Time
+}
+
+// FilterByBlocklist removes versions that are blocked or do not match the
+// allowlist. A version that is excluded but still referenced by a Shoot is not
+// dropped: it is kept with Classification force-set to Deprecated and
+// ExpirationDate set to Now, so Gardener force-migrates the referencing Shoots
+// at their next maintenance window. Excluded-and-unreferenced versions are
+// removed entirely.
+func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage {
+	if il.Config == nil || (len(il.Config.BlockedVersions) == 0 && len(il.Config.AllowedVersionPatterns) == 0) {
+		return images
+	}
+
+	blocked := make(map[string]struct{}, len(il.Config.BlockedVersions))
+	for _, v := range il.Config.BlockedVersions {
+		blocked[gc.NormalizeTag(v)] = struct{}{}
+	}
+
+	patterns := make([]versionPattern, 0, len(il.Config.AllowedVersionPatterns))
+	for _, p := range il.Config.AllowedVersionPatterns {
+		vp, err := parseVersionPattern(p)
+		if err != nil {
+			il.Log.Error(err, "ignoring invalid allowed version pattern", "image", il.ImageName, "pattern", p)
+			continue
+		}
+		patterns = append(patterns, vp)
+	}
+
+	kept := make([]SourceImage, 0, len(images))
+	for _, img := range images {
+		if !isExcluded(img, blocked, patterns) {
+			kept = append(kept, img)
+			continue
+		}
+		if !il.isReferenced(img) {
+			continue
+		}
+		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
+			"image", il.ImageName, "version", img.effectiveVersion())
+		img = il.deprecatedImage(img)
+		kept = append(kept, img)
+	}
+	if len(kept) == 0 && len(images) > 0 {
+		il.Log.Info("all versions excluded by blocklist/allowlist; nothing written for this image",
+			"image", il.ImageName)
+	}
+	return kept
+}
+
+// isReferenced reports whether the image's Version or CleanVersion is referenced
+// by a Shoot.
+func (il *ImageLifecycle) isReferenced(img SourceImage) bool {
+	if _, ok := il.Referenced[img.Version]; ok {
+		return true
+	}
+	if img.CleanVersion != "" {
+		if _, ok := il.Referenced[img.CleanVersion]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (il *ImageLifecycle) deprecatedImage(img SourceImage) SourceImage {
+	img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+	img.ExpirationDate = &metav1.Time{Time: il.Now}
+	return img
+}
+
+// isExcluded reports whether an image is blocked or fails a non-empty allowlist.
+func isExcluded(img SourceImage, blocked map[string]struct{}, patterns []versionPattern) bool {
+	if _, ok := blocked[img.Version]; ok {
+		return true
+	}
+	if img.CleanVersion != "" {
+		if _, ok := blocked[img.CleanVersion]; ok {
+			return true
+		}
+	}
+	if len(patterns) == 0 {
+		return false
+	}
+	return !matchesAnyPattern(img.effectiveVersion(), patterns)
+}
+
+// matchesAnyPattern reports whether version matches at least one pattern. A
+// version that cannot be parsed as semver matches nothing, so the allowlist acts
+// as a strict whitelist.
+func matchesAnyPattern(version string, patterns []versionPattern) bool {
+	parsed, err := semver.ParseTolerant(version)
+	if err != nil {
+		return false
+	}
+	for _, p := range patterns {
+		if p.matches(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+// versionPattern is a glob-style match over semantic version components. Each of
+// major/minor/patch is either a fixed value or a wildcard. Trailing components
+// omitted from the pattern are treated as wildcards, so "2150" and "2150.*" both
+// mean "major == 2150, any minor, any patch".
+type versionPattern struct {
+	major, minor, patch patternComponent
+}
+
+type patternComponent struct {
+	wildcard bool
+	value    uint64
+}
+
+// parseVersionPattern parses a pattern such as "2150.*" or "2150.1.0" into a
+// versionPattern. Only "*" and non-negative integers are accepted per component;
+// at most three components are allowed.
+func parseVersionPattern(pattern string) (versionPattern, error) {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return versionPattern{}, errors.New("pattern is empty")
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) > 3 {
+		return versionPattern{}, errors.New("pattern has more than three components")
+	}
+	// Default omitted trailing components to wildcards.
+	vp := versionPattern{
+		major: patternComponent{wildcard: true},
+		minor: patternComponent{wildcard: true},
+		patch: patternComponent{wildcard: true},
+	}
+	targets := []*patternComponent{&vp.major, &vp.minor, &vp.patch}
+	for i, part := range parts {
+		comp, err := parsePatternComponent(part)
+		if err != nil {
+			return versionPattern{}, err
+		}
+		*targets[i] = comp
+	}
+	return vp, nil
+}
+
+func parsePatternComponent(part string) (patternComponent, error) {
+	if part == "*" {
+		return patternComponent{wildcard: true}, nil
+	}
+	value, err := strconv.ParseUint(part, 10, 64)
+	if err != nil {
+		return patternComponent{}, fmt.Errorf("component %q is neither %q nor a non-negative integer", part, "*")
+	}
+	return patternComponent{value: value}, nil
+}
+
+func (p versionPattern) matches(v semver.Version) bool {
+	return p.major.matches(v.Major) && p.minor.matches(v.Minor) && p.patch.matches(v.Patch)
+}
+
+func (c patternComponent) matches(v uint64) bool {
+	return c.wildcard || c.value == v
+}

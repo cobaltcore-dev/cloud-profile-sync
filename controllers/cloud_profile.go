@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/blang/semver/v4"
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
@@ -27,9 +28,13 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	base := &mcp.Spec.CloudProfile
 
+	// Shoots are needed to compute protected / referenced versions: for garbage
+	// collection, and for deprecating excluded-but-referenced versions via the
+	// per-image blocklist/allowlist config.
 	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
+	needShootsForConfig := !mcp.Spec.MachineImagesPaused && anyImageConfig(mcp.Spec.MachineImageUpdates)
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
-	needShoots := needShootsForGC || needShootsForK8s
+	needShoots := needShootsForGC || needShootsForConfig || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
 	if needShoots {
 		shoots = &gardenerv1beta1.ShootList{}
@@ -190,10 +195,12 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	if err != nil {
 		return nil, nil, err
 	}
-
-	filter, err := r.buildGCFilter(ctx, mcp, shoots, update)
+	gcFilter, err := r.buildGCFilter(ctx, mcp, shoots, update)
 	if err != nil {
+		// Garbage collection is best-effort: a transient registry failure must
+		// not block the rest of the reconcile. Fall back to no GC filtering.
 		log.Error(err, "skipping garbage collection for machine image", "image", update.ImageName)
+		gcFilter = nil
 	}
 
 	updater := ossync.ImageUpdater{
@@ -204,13 +211,24 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		EnableCapabilities:  r.EnableCapabilities,
 		MinVersionForUpdate: update.MinVersionForUpdate,
 		UpdateStrategy:      update.UpdateStrategy,
-		Filter:              filter,
+		Filter:              gcFilter,
+	}
+
+	lifecycle := ossync.ImageLifecycle{
+		Log:        log,
+		Config:     update.Config,
+		ImageName:  update.ImageName,
+		Referenced: referencedVersions(shoots, mcp.Name, update.ImageName),
+		Now:        time.Now(),
 	}
 
 	sourceImages, err := updater.Fetch(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetching machine images failed: %w", err)
 	}
+
+	sourceImages = lifecycle.FilterByBlocklist(sourceImages)
+
 	images, providerConfig, err := updater.Apply(mcp.Spec.CloudProfile.MachineCapabilities, baseImages, baseProviderConfig, sourceImages)
 	if err != nil {
 		return nil, nil, fmt.Errorf("applying machine images failed: %w", err)
@@ -223,6 +241,16 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	}
 	log.Info("prepared machine image update", "image", update.ImageName, "sourceImages", len(sourceImages), "versions", versionCount)
 	return images, providerConfig, nil
+}
+
+func anyImageConfig(updates []v1alpha1.MachineImageUpdate) bool {
+	for _, update := range updates {
+		c := update.Config
+		if c != nil && (len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) prepareKubernetesUpdate(ctx context.Context, log logr.Logger, cfg v1alpha1.KubernetesVersionUpdateConfig, shoots *gardenerv1beta1.ShootList) ([]gardenerv1beta1.ExpirableVersion, error) {
