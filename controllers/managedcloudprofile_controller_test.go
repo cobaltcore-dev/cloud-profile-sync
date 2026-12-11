@@ -127,6 +127,19 @@ func validMachineImage(name string, versions ...string) gardenerv1beta1.MachineI
 	}
 }
 
+// setGCForAllUpdates assigns the given garbage collection config to every
+// MachineImageUpdate's filters. GC moved from a global spec field to a
+// per-update filters.gc block, so tests that enable GC must set it on each
+// update.
+func setGCForAllUpdates(mcp *v1alpha1.ManagedCloudProfile, cfg *v1alpha1.GarbageCollectionConfig) {
+	for i := range mcp.Spec.MachineImageUpdates {
+		if mcp.Spec.MachineImageUpdates[i].Filters == nil {
+			mcp.Spec.MachineImageUpdates[i].Filters = &v1alpha1.MachineImageFilters{}
+		}
+		mcp.Spec.MachineImageUpdates[i].Filters.GC = cfg
+	}
+}
+
 // expectReconcileStatus waits until the ManagedCloudProfile reaches the given
 // reconcile status, surfacing its conditions on failure.
 func expectReconcileStatus(ctx context.Context, mcp *v1alpha1.ManagedCloudProfile, status v1alpha1.ReconcileStatus) {
@@ -361,6 +374,81 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
 	})
 
+	It("excludes blocked and non-allowlisted versions from the CloudProfile", func(ctx SpecContext) {
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-filters"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
+			{
+				Source: v1alpha1.MachineImageUpdateSource{
+					OCI: &v1alpha1.OCI{
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
+						Insecure:   true,
+					},
+				},
+				Provider: v1alpha1.MachineImageUpdateProvider{
+					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
+					},
+				},
+				ImageName: "the-image",
+				// The source yields 1.0.0 and 1.0.1+abc. Allow only major 1 and
+				// block 1.0.1 so exactly 1.0.0 survives.
+				Filters: &v1alpha1.MachineImageFilters{
+					AllowedVersionPatterns: []string{"1.*"},
+					BlockedVersions:        []string{"1.0.1+abc"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+
+		cloudProfile := getCloudProfile(ctx, mcp.Name)
+		vers := versionsByMachineImage(cloudProfile, "the-image")
+		Expect(vers).To(ConsistOf("1.0.0"))
+
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
+	})
+
+	It("reports failure when filters remove every source version", func(ctx SpecContext) {
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-filters-empty"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
+			{
+				Source: v1alpha1.MachineImageUpdateSource{
+					OCI: &v1alpha1.OCI{
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
+						Insecure:   true,
+					},
+				},
+				Provider: v1alpha1.MachineImageUpdateProvider{
+					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
+					},
+				},
+				ImageName: "the-image",
+				// No source version matches major 9999, so the allowlist removes
+				// everything and the reconcile must fail rather than write an
+				// empty image set.
+				Filters: &v1alpha1.MachineImageFilters{
+					AllowedVersionPatterns: []string{"9999.*"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
+
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+	})
+
 	It("keeps existing images when machine image updates are paused", func(ctx SpecContext) {
 		keptVersion := "4242.0.0"
 
@@ -593,10 +681,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			},
 		}
 
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-		}
+		})
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
@@ -692,10 +780,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-		}
+		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		reconciler := &controllers.Reconciler{
@@ -801,10 +889,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			},
 		}
 
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: time.Second},
-		}
+		})
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
@@ -893,11 +981,13 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 								Repository: "account/repo",
 							},
 						},
+						Filters: &v1alpha1.MachineImageFilters{
+							GC: &v1alpha1.GarbageCollectionConfig{
+								Enabled: true,
+								MaxAge:  metav1.Duration{Duration: 0},
+							},
+						},
 					},
-				},
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 0},
 				},
 			},
 		}
@@ -954,10 +1044,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: 3600000000000},
-		}
+		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -999,10 +1089,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: 3600000000000},
-		}
+		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -1135,10 +1225,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{
+		setGCForAllUpdates(&mcp, &v1alpha1.GarbageCollectionConfig{
 			Enabled: true,
 			MaxAge:  metav1.Duration{Duration: 0},
-		}
+		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -1248,11 +1338,13 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 								Repository: "account/cap-repo",
 							},
 						},
+						Filters: &v1alpha1.MachineImageFilters{
+							GC: &v1alpha1.GarbageCollectionConfig{
+								Enabled: true,
+								MaxAge:  metav1.Duration{Duration: 0},
+							},
+						},
 					},
-				},
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 0},
 				},
 			},
 		}
@@ -1328,11 +1420,13 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 							Registry: "repo", Repository: "gc-flavor-image",
 						},
 					},
+					Filters: &v1alpha1.MachineImageFilters{
+						GC: &v1alpha1.GarbageCollectionConfig{
+							Enabled: true,
+							MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
+						},
+					},
 				}},
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
@@ -1409,11 +1503,13 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 								Repository: "multi-flavor-image",
 							},
 						},
+						Filters: &v1alpha1.MachineImageFilters{
+							GC: &v1alpha1.GarbageCollectionConfig{
+								Enabled: true,
+								MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
+							},
+						},
 					},
-				},
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
 				},
 			},
 		}
@@ -1515,11 +1611,13 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 								Repository: "cascade-image",
 							},
 						},
+						Filters: &v1alpha1.MachineImageFilters{
+							GC: &v1alpha1.GarbageCollectionConfig{
+								Enabled: true,
+								MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
+							},
+						},
 					},
-				},
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
 				},
 			},
 		}

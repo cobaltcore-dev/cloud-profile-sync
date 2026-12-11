@@ -80,7 +80,8 @@ func (f *Filter) keep(img ossync.SourceImage) bool {
 }
 
 func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedCloudProfile, shoots *gardenerv1beta1.ShootList, update v1alpha1.MachineImageUpdate) (ossync.VersionFilter, error) {
-	if mcp.Spec.GarbageCollection == nil || !mcp.Spec.GarbageCollection.Enabled {
+	gcConfig := gcConfigFor(update)
+	if gcConfig == nil || !gcConfig.Enabled {
 		return nil, nil
 	}
 	// Garbage collection only removes machine image versions, so honor the
@@ -92,8 +93,8 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 	if update.Source.OCI == nil {
 		return nil, nil
 	}
-	if mcp.Spec.GarbageCollection.MaxAge.Duration < 0 {
-		return nil, fmt.Errorf("invalid garbage collection maxAge: %s", mcp.Spec.GarbageCollection.MaxAge.String())
+	if gcConfig.MaxAge.Duration < 0 {
+		return nil, fmt.Errorf("invalid garbage collection maxAge: %s", gcConfig.MaxAge.String())
 	}
 
 	registryClient, err := r.RegistryProviderFunc(update.Source.OCI.Registry)
@@ -115,8 +116,29 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 	return &Filter{
 		Tags:      tags,
 		Protected: protected,
-		Cutoff:    time.Now().Add(-mcp.Spec.GarbageCollection.MaxAge.Duration),
+		Cutoff:    time.Now().Add(-gcConfig.MaxAge.Duration),
 	}, nil
+}
+
+// gcConfigFor returns the garbage collection config for a machine image update,
+// or nil when the update has no filters or no GC configured.
+func gcConfigFor(update v1alpha1.MachineImageUpdate) *v1alpha1.GarbageCollectionConfig {
+	if update.Filters == nil {
+		return nil
+	}
+	return update.Filters.GC
+}
+
+// anyGCEnabled reports whether at least one machine image update has garbage
+// collection enabled. Used to decide whether Shoots must be listed for
+// protected-version computation.
+func anyGCEnabled(updates []v1alpha1.MachineImageUpdate) bool {
+	for _, update := range updates {
+		if cfg := gcConfigFor(update); cfg != nil && cfg.Enabled {
+			return true
+		}
+	}
+	return false
 }
 
 func referencedVersions(shoots *gardenerv1beta1.ShootList, cloudProfileName, imageName string) map[string]struct{} {

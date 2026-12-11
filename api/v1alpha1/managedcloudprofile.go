@@ -22,9 +22,6 @@ type ManagedCloudProfileSpec struct {
 	// MachineImageUpdates contains the source and provider information to automate machine images.
 	// +optional
 	MachineImageUpdates []MachineImageUpdate `json:"machineImageUpdates,omitempty"`
-	// GarbageCollection contains configuration for automated garbage collection
-	// +optional
-	GarbageCollection *GarbageCollectionConfig `json:"garbageCollection,omitempty"`
 
 	// KubernetesUpdate contains the source and provider information to automate Kubernetes version updates.
 	// +optional
@@ -123,6 +120,33 @@ type MachineImageUpdate struct {
 	// for this image. This is useful when the image is not listed in spec.cloudProfile.machineImages.
 	// +optional
 	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy `json:"updateStrategy,omitempty"`
+
+	// Filters restricts which source versions are written into the CloudProfile
+	// for this image.
+	// +optional
+	Filters *MachineImageFilters `json:"filters,omitempty"`
+}
+
+// MachineImageFilters configures which source versions are admitted into the
+// CloudProfile for a single machine image update.
+type MachineImageFilters struct {
+	// GC configures age-based garbage collection of stale versions. Only
+	// supported for OCI sources.
+	// +optional
+	GC *GarbageCollectionConfig `json:"gc,omitempty"`
+
+	// BlockedVersions lists versions that are excluded from the CloudProfile even
+	// if present in the source (e.g. "2150.10.0"). Matching is exact against both
+	// the full registry tag and the semantic version.
+	// +optional
+	BlockedVersions []string `json:"blockedVersions,omitempty"`
+
+	// AllowedVersionPatterns, when non-empty, keeps only versions matching at
+	// least one glob-style pattern (e.g. "2150.*"). Patterns are matched per
+	// semantic version component, where "*" matches any value at that level.
+	// An empty list allows all versions.
+	// +optional
+	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 }
 
 // ImageFilter defines admission criteria for source images.

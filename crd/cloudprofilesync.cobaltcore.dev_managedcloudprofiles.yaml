@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.22.0
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: managedcloudprofiles.cloudprofilesync.cobaltcore.dev
 spec:
   group: cloudprofilesync.cobaltcore.dev
@@ -597,22 +597,6 @@ spec:
                 - kubernetes
                 - type
                 type: object
-              garbageCollection:
-                description: GarbageCollection contains configuration for automated
-                  garbage collection
-                properties:
-                  enabled:
-                    description: Enabled toggles garbage collection for this image.
-                    type: boolean
-                  maxAge:
-                    description: |-
-                      MaxAge defines the maximum age for images to keep. Images older than
-                      now - MaxAge are eligible for deletion.
-                    type: string
-                    x-kubernetes-validations:
-                    - message: maxAge must not be negative
-                      rule: duration(self) >= duration('0s')
-                type: object
               kubernetesUpdate:
                 description: KubernetesUpdate contains the source and provider information
                   to automate Kubernetes version updates.
@@ -704,6 +688,47 @@ spec:
                   information to automate machine images.
                 items:
                   properties:
+                    filters:
+                      description: |-
+                        Filters restricts which source versions are written into the CloudProfile
+                        for this image.
+                      properties:
+                        allowedVersionPatterns:
+                          description: |-
+                            AllowedVersionPatterns, when non-empty, keeps only versions matching at
+                            least one glob-style pattern (e.g. "2150.*"). Patterns are matched per
+                            semantic version component, where "*" matches any value at that level.
+                            An empty list allows all versions.
+                          items:
+                            type: string
+                          type: array
+                        blockedVersions:
+                          description: |-
+                            BlockedVersions lists versions that are excluded from the CloudProfile even
+                            if present in the source (e.g. "2150.10.0"). Matching is exact against both
+                            the full registry tag and the semantic version.
+                          items:
+                            type: string
+                          type: array
+                        gc:
+                          description: |-
+                            GC configures age-based garbage collection of stale versions. Only
+                            supported for OCI sources.
+                          properties:
+                            enabled:
+                              description: Enabled toggles garbage collection for
+                                this image.
+                              type: boolean
+                            maxAge:
+                              description: |-
+                                MaxAge defines the maximum age for images to keep. Images older than
+                                now - MaxAge are eligible for deletion.
+                              type: string
+                              x-kubernetes-validations:
+                              - message: maxAge must not be negative
+                                rule: duration(self) >= duration('0s')
+                          type: object
+                      type: object
                     imageName:
                       description: ImageName is the name of the image to maintain
                         automatically
@@ -713,13 +738,6 @@ spec:
                         MinVersionForUpdate specifies the minimum image version from which an
                         in-place update to this version can be performed. When set, Gardener
                         admission permits in-place OS updates on existing worker pools.
-                      type: string
-                    updateStrategy:
-                      description: |-
-                        UpdateStrategy is the update strategy to use for the machine image.
-                        Possible values are patch, minor, or major (default).
-                        When set, it overrides the updateStrategy defined in spec.cloudProfile.machineImages
-                        for this image.
                       type: string
                     provider:
                       description: Provider contains configuration for a provider
@@ -896,6 +914,13 @@ spec:
                           - repository
                           type: object
                       type: object
+                    updateStrategy:
+                      description: |-
+                        UpdateStrategy is the update strategy to use for the machine image.
+                        Possible values are patch, minor, or major (default).
+                        When set, it overrides the updateStrategy defined in spec.cloudProfile.machineImages
+                        for this image. This is useful when the image is not listed in spec.cloudProfile.machineImages.
+                      type: string
                   required:
                   - imageName
                   - provider

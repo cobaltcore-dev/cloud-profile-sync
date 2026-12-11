@@ -27,7 +27,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	base := &mcp.Spec.CloudProfile
 
-	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
+	needShootsForGC := !mcp.Spec.MachineImagesPaused && anyGCEnabled(mcp.Spec.MachineImageUpdates)
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
 	needShoots := needShootsForGC || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
@@ -190,10 +190,28 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	if err != nil {
 		return nil, nil, err
 	}
-
-	filter, err := r.buildGCFilter(ctx, mcp, shoots, update)
+	versionFilters, err := buildVersionFilters(update)
 	if err != nil {
+		return nil, nil, fmt.Errorf("invalid version filters for image %q: %w", update.ImageName, err)
+	}
+	hasVersionFilters := len(versionFilters) > 0
+
+	gcFilter, err := r.buildGCFilter(ctx, mcp, shoots, update)
+	if err != nil {
+		// Garbage collection is best-effort: a transient registry failure must
+		// not block the rest of the reconcile. Fall back to no GC filtering.
 		log.Error(err, "skipping garbage collection for machine image", "image", update.ImageName)
+		gcFilter = nil
+	}
+
+	chain := make(chainFilter, 0, len(versionFilters)+1)
+	chain = append(chain, versionFilters...)
+	if gcFilter != nil {
+		chain = append(chain, gcFilter)
+	}
+	var filter ossync.VersionFilter
+	if len(chain) > 0 {
+		filter = chain
 	}
 
 	updater := ossync.ImageUpdater{
@@ -210,6 +228,12 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	sourceImages, err := updater.Fetch(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetching machine images failed: %w", err)
+	}
+	if hasVersionFilters && len(sourceImages) == 0 {
+		return nil, nil, fmt.Errorf(
+			"all source versions for image %q were removed by the configured version filters "+
+				"(blockedVersions/allowedVersionPatterns); refusing to write an empty image set",
+			update.ImageName)
 	}
 	images, providerConfig, err := updater.Apply(mcp.Spec.CloudProfile.MachineCapabilities, baseImages, baseProviderConfig, sourceImages)
 	if err != nil {
