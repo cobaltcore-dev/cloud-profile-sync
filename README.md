@@ -47,7 +47,28 @@ spec:
           name: ""
           namespace: ""
           key: ""
+    filters: # optional, restricts which source versions enter the CloudProfile
+      # blockedVersions excludes exact versions even if present in the source.
+      blockedVersions:
+      - "2428.0.0"
+      # allowedVersionPatterns, when non-empty, keeps only versions matching at
+      # least one glob-style pattern. "*" matches any value at that semantic
+      # version component; omitted trailing components default to "*".
+      # "2150.*" means major 2150, any minor/patch.
+      allowedVersionPatterns:
+      - "2150.*"
+      # gc configures age-based garbage collection of stale versions (OCI only).
+      # NOTE: garbage collection was previously configured globally under
+      # spec.garbageCollection; it is now per-image under filters.gc.
+      gc:
+        enabled: true
+        maxAge: 168h
 ```
+
+If filters remove every version for an image (for example, blocking the only
+supported version, or an allowlist that matches nothing), the reconcile fails
+with a clear error instead of writing an empty image set into the CloudProfile.
+
 Reconciliation takes care of creating the respective `CloudProfile`.
 
 ## Support, Feedback, Contributing
