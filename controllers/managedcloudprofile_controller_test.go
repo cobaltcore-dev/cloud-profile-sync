@@ -13,7 +13,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -123,7 +122,7 @@ func validMachineImage(name string, versions ...string) gardenerv1beta1.MachineI
 	return gardenerv1beta1.MachineImage{
 		Name:           name,
 		Versions:       mivs,
-		UpdateStrategy: ptr.To(gardenerv1beta1.UpdateStrategyMajor),
+		UpdateStrategy: new(gardenerv1beta1.UpdateStrategyMajor),
 	}
 }
 
