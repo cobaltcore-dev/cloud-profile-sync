@@ -103,6 +103,7 @@ func (il *ImageLifecycle) isReferenced(img SourceImage) bool {
 func (il *ImageLifecycle) deprecatedImage(img SourceImage) SourceImage {
 	img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
 	img.ExpirationDate = &metav1.Time{Time: il.Now}
+	img.ForceExpire = true
 	return img
 }
 

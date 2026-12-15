@@ -808,6 +808,55 @@ var _ = Describe("ImageUpdater", func() {
 			Expect(cpSpec.MachineImages[0].Versions[0].ExpirationDate).To(Equal(&existing)) //nolint:staticcheck // legacy field; Lifecycle needs the VersionClassificationLifecycle feature gate
 		})
 
+		Describe("with ForceExpire", func() {
+			existingSpec := func(date metav1.Time) gardencorev1beta1.CloudProfileSpec {
+				return gardencorev1beta1.CloudProfileSpec{
+					MachineImages: []gardencorev1beta1.MachineImage{
+						{Name: "test", Versions: []gardencorev1beta1.MachineImageVersion{
+							{ExpirableVersion: gardencorev1beta1.ExpirableVersion{
+								Version:        "1.0.0",
+								Classification: &deprecated, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+								ExpirationDate: &date,       //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+							}, Architectures: []string{"amd64"}},
+						}},
+					},
+				}
+			}
+			now := metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+
+			It("shortens an existing later expiration date to the enforced one", func(ctx SpecContext) {
+				cpSpec := existingSpec(metav1.NewTime(now.AddDate(1, 0, 0)))
+				mockSource.images = []ossync.SourceImage{
+					{Version: "1.0.0", Architectures: []string{"amd64"}, Classification: &deprecated, ExpirationDate: &now, ForceExpire: true},
+				}
+				updater := newUpdater()
+				Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+				Expect(cpSpec.MachineImages[0].Versions[0].ExpirationDate).To(Equal(&now)) //nolint:staticcheck // legacy field; Lifecycle needs the VersionClassificationLifecycle feature gate
+			})
+
+			It("keeps an existing earlier expiration date", func(ctx SpecContext) {
+				earlier := metav1.NewTime(now.AddDate(-1, 0, 0))
+				cpSpec := existingSpec(earlier)
+				mockSource.images = []ossync.SourceImage{
+					{Version: "1.0.0", Architectures: []string{"amd64"}, Classification: &deprecated, ExpirationDate: &now, ForceExpire: true},
+				}
+				updater := newUpdater()
+				Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+				Expect(cpSpec.MachineImages[0].Versions[0].ExpirationDate).To(Equal(&earlier)) //nolint:staticcheck // legacy field; Lifecycle needs the VersionClassificationLifecycle feature gate
+			})
+
+			It("does not shorten an existing later date without ForceExpire", func(ctx SpecContext) {
+				later := metav1.NewTime(now.AddDate(1, 0, 0))
+				cpSpec := existingSpec(later)
+				mockSource.images = []ossync.SourceImage{
+					{Version: "1.0.0", Architectures: []string{"amd64"}, Classification: &deprecated, ExpirationDate: &now},
+				}
+				updater := newUpdater()
+				Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+				Expect(cpSpec.MachineImages[0].Versions[0].ExpirationDate).To(Equal(&later)) //nolint:staticcheck // legacy field; Lifecycle needs the VersionClassificationLifecycle feature gate
+			})
+		})
+
 		It("uses the source's expiration date for a new deprecated version", func(ctx SpecContext) {
 			fromSource := metav1.NewTime(time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC))
 			mockSource.images = []ossync.SourceImage{

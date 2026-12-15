@@ -180,6 +180,8 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 			Expect(got[0].ExpirationDate.Time).To(Equal(now))
 			Expect(got[1].Classification).To(BeNil(), "untouched versions must not be modified")
 			Expect(got[1].ExpirationDate).To(BeNil())
+			Expect(got[0].ForceExpire).To(BeTrue())
+			Expect(got[1].ForceExpire).To(BeFalse())
 			Expect(logs()).To(ContainSubstring("force-deprecated"))
 			Expect(logs()).To(ContainSubstring("2150.9.0"))
 		})
