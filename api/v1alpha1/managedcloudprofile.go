@@ -22,6 +22,7 @@ type ManagedCloudProfileSpec struct {
 	// MachineImageUpdates contains the source and provider information to automate machine images.
 	// +optional
 	MachineImageUpdates []MachineImageUpdate `json:"machineImageUpdates,omitempty"`
+
 	// GarbageCollection contains configuration for automated garbage collection
 	// +optional
 	GarbageCollection *GarbageCollectionConfig `json:"garbageCollection,omitempty"`
@@ -123,6 +124,41 @@ type MachineImageUpdate struct {
 	// for this image. This is useful when the image is not listed in spec.cloudProfile.machineImages.
 	// +optional
 	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy `json:"updateStrategy,omitempty"`
+
+	// Config restricts and adjusts which source versions are written into the
+	// CloudProfile for this image (blocklist / allowlist).
+	// +optional
+	Config *MachineImageConfig `json:"config,omitempty"`
+}
+
+// MachineImageConfig controls which source versions are admitted into the
+// CloudProfile for a single machine image update.
+//
+// A version is excluded when it appears in BlockedVersions, or when
+// AllowedVersionPatterns is non-empty and the version matches none of the
+// patterns. An excluded version that is still referenced by a Shoot is kept but
+// force-set to Deprecated with expirationDate=now (so Gardener force-migrates
+// the Shoots at their next maintenance window); an excluded version that is not
+// referenced is removed entirely.
+type MachineImageConfig struct {
+	// BlockedVersions lists exact semantic versions excluded from the CloudProfile
+	// (e.g. "2150.10.0"). Matching is exact against both the full registry tag
+	// and the semantic version.
+	// +optional
+	// +kubebuilder:validation:items:Pattern=`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`
+	BlockedVersions []string `json:"blockedVersions,omitempty"`
+
+	// AllowedVersionPatterns, when non-empty, admits only versions matching at
+	// least one glob-style pattern (e.g. "2150.*"). Patterns are matched per
+	// semantic version component, where "*" matches any value at that level.
+	// Each pattern has one to three dot-separated components, each either "*" or
+	// a non-negative integer (e.g. "2150", "2150.*", "2150.1.0"). Omitted trailing
+	// components default to "*". An empty list allows all versions.
+	// +optional
+	// +kubebuilder:validation:items:Pattern=`^(\*|0|[1-9][0-9]*)(\.(\*|0|[1-9][0-9]*)){0,2}$`
+	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
+
+	// Classification is added in #1594.
 }
 
 // ImageFilter defines admission criteria for source images.

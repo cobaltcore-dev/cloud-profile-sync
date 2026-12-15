@@ -41,6 +41,26 @@ type SourceImage struct {
 	Classification *gardenerv1beta1.VersionClassification
 	// ExpirationDate is the date after which the version should no longer be used.
 	ExpirationDate *metav1.Time
+	// ForceExpire marks ExpirationDate as an enforced deadline rather than a
+	// first-seen stamp: an expiration date that is already present in the
+	// CloudProfile is normally preserved, but for a ForceExpire image the earlier
+	// of the two wins, so the version expires no later than ExpirationDate.
+	ForceExpire bool
+}
+
+// EarliestTime returns the earlier of two optional timestamps. A nil value means
+// "not set" and loses against any set value.
+func EarliestTime(a, b *metav1.Time) *metav1.Time {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	case b.Before(a):
+		return b
+	default:
+		return a
+	}
 }
 
 // RegionImage is the image identifier for a single version in a single region.
@@ -126,6 +146,9 @@ type ImageUpdater struct {
 }
 
 func (iu *ImageUpdater) resolveExpiration(src SourceImage, existing *metav1.Time) *metav1.Time {
+	if src.ForceExpire {
+		return EarliestTime(existing, src.ExpirationDate)
+	}
 	return cmp.Or(existing, src.ExpirationDate)
 }
 

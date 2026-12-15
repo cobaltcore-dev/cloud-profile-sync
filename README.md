@@ -47,7 +47,32 @@ spec:
           name: ""
           namespace: ""
           key: ""
+    config: # optional, restricts which source versions enter the CloudProfile
+      # blockedVersions excludes exact semantic versions even if present in the source.
+      blockedVersions:
+      - "2428.0.0"
+      # allowedVersionPatterns, when non-empty, keeps only versions matching at
+      # least one glob-style pattern. "*" matches any value at that semantic
+      # version component; omitted trailing components default to "*".
+      # "2150.*" means major 2150, any minor/patch.
+      allowedVersionPatterns:
+      - "2150.*"
+  garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
+    enabled: true
+    maxAge: 168h
 ```
+
+A version excluded by `config` (blocked, or not matching a non-empty
+`allowedVersionPatterns`) is removed from the CloudProfile. If a Shoot still
+references it, it is kept instead, marked `deprecated` with `expirationDate` set
+to the time of the reconcile, so Gardener treats it as expired and force-migrates
+the Shoots at their next maintenance window.
+
+If `config` removes every version for an image (for example, blocking the only
+supported version, or an allowlist that matches nothing), the image is left
+without versions and Gardener rejects the CloudProfile, which is reported in the
+status of the `ManagedCloudProfile`.
+
 Reconciliation takes care of creating the respective `CloudProfile`.
 
 ## Support, Feedback, Contributing

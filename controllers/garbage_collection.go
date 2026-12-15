@@ -121,6 +121,11 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 
 func referencedVersions(shoots *gardenerv1beta1.ShootList, cloudProfileName, imageName string) map[string]struct{} {
 	referenced := make(map[string]struct{})
+	// shoots is nil when no feature needing them (GC, blocklist/allowlist,
+	// Kubernetes updates) is configured.
+	if shoots == nil {
+		return referenced
+	}
 	for _, shoot := range shoots.Items {
 		if shoot.Spec.CloudProfile == nil || shoot.Spec.CloudProfile.Name != cloudProfileName {
 			continue
