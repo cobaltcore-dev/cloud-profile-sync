@@ -714,16 +714,20 @@ spec:
                             AllowedVersionPatterns, when non-empty, admits only versions matching at
                             least one glob-style pattern (e.g. "2150.*"). Patterns are matched per
                             semantic version component, where "*" matches any value at that level.
-                            An empty list allows all versions.
+                            Each pattern has one to three dot-separated components, each either "*" or
+                            a non-negative integer (e.g. "2150", "2150.*", "2150.1.0"). Omitted trailing
+                            components default to "*". An empty list allows all versions.
                           items:
+                            pattern: ^(\*|0|[1-9][0-9]*)(\.(\*|0|[1-9][0-9]*)){0,2}$
                             type: string
                           type: array
                         blockedVersions:
                           description: |-
-                            BlockedVersions lists exact version strings excluded from the CloudProfile
+                            BlockedVersions lists exact semantic versions excluded from the CloudProfile
                             (e.g. "2150.10.0"). Matching is exact against both the full registry tag
                             and the semantic version.
                           items:
+                            pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
                             type: string
                           type: array
                       type: object

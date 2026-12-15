@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -570,6 +571,45 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
+	})
+
+	DescribeTable("rejects malformed blocklist/allowlist entries at admission",
+		func(ctx SpecContext, cfg *v1alpha1.MachineImageConfig, wantField string) {
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "test-oci-invalid-config"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{ociUpdateWithConfig(cfg)}
+
+			err := k8sClient.Create(ctx, &mcp)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantField)))
+		},
+		Entry("allowlist pattern with a non-numeric component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.x"}}, "allowedVersionPatterns"),
+		Entry("allowlist pattern with too many components",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.1.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist pattern with a leading zero",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"02150.*"}}, "allowedVersionPatterns"),
+		Entry("empty allowlist pattern",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{""}}, "allowedVersionPatterns"),
+		Entry("blocked version that is not a semantic version",
+			&v1alpha1.MachineImageConfig{BlockedVersions: []string{"not-a-version"}}, "blockedVersions"),
+		Entry("blocked version with a wildcard",
+			&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.*"}}, "blockedVersions"),
+		Entry("blocked version with only two components",
+			&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.10"}}, "blockedVersions"),
+	)
+
+	It("accepts semantic blocked versions and wildcard allowlist patterns at admission", func(ctx SpecContext) {
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-valid-config"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{ociUpdateWithConfig(&v1alpha1.MachineImageConfig{
+			BlockedVersions:        []string{"2150.10.0", "1.0.1+abc", "1.0.1_abc", "1890.0.0-sci-usi", "1.2.3-rc.1+build.5"},
+			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*"},
+		})}
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 	})
 
 	It("reconciles an image without config and without any Shoot-dependent feature", func(ctx SpecContext) {

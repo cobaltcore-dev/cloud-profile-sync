@@ -141,17 +141,21 @@ type MachineImageUpdate struct {
 // the Shoots at their next maintenance window); an excluded version that is not
 // referenced is removed entirely.
 type MachineImageConfig struct {
-	// BlockedVersions lists exact version strings excluded from the CloudProfile
+	// BlockedVersions lists exact semantic versions excluded from the CloudProfile
 	// (e.g. "2150.10.0"). Matching is exact against both the full registry tag
 	// and the semantic version.
 	// +optional
+	// +kubebuilder:validation:items:Pattern=`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`
 	BlockedVersions []string `json:"blockedVersions,omitempty"`
 
 	// AllowedVersionPatterns, when non-empty, admits only versions matching at
 	// least one glob-style pattern (e.g. "2150.*"). Patterns are matched per
 	// semantic version component, where "*" matches any value at that level.
-	// An empty list allows all versions.
+	// Each pattern has one to three dot-separated components, each either "*" or
+	// a non-negative integer (e.g. "2150", "2150.*", "2150.1.0"). Omitted trailing
+	// components default to "*". An empty list allows all versions.
 	// +optional
+	// +kubebuilder:validation:items:Pattern=`^(\*|0|[1-9][0-9]*)(\.(\*|0|[1-9][0-9]*)){0,2}$`
 	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 
 	// Classification is added in #1594.

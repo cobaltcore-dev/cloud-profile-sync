@@ -140,7 +140,7 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 		)
 
 		It("skips malformed patterns, logs them, and keeps honoring valid ones", func() {
-			for _, bad := range []string{"2150.x", "2150.1.0.0", "", "2150.*.*.*", "v2150.*"} {
+			for _, bad := range []string{"2150.x", "2150.1.0.0", "", "2150.*.*.*", "v2150.*", "-1.*", "+2150.*", "02150.*"} {
 				lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{bad, "2150.*"}})
 				got := lc.FilterByBlocklist([]ossync.SourceImage{{Version: "2150.1.0"}, {Version: "2428.0.0"}})
 				Expect(versionsOf(got)).To(Equal([]string{"2150.1.0"}), "pattern %q", bad)

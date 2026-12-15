@@ -33,7 +33,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 	// collection, and for deprecating excluded-but-referenced versions via the
 	// per-image blocklist/allowlist config.
 	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
-	needShootsForConfig := !mcp.Spec.MachineImagesPaused && anyImageConfig(mcp.Spec.MachineImageUpdates)
+	needShootsForConfig := !mcp.Spec.MachineImagesPaused && needShootsToAnyImageUpdate(mcp.Spec.MachineImageUpdates)
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
 	needShoots := needShootsForGC || needShootsForConfig || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
@@ -266,7 +266,7 @@ func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[str
 	return keys
 }
 
-func anyImageConfig(updates []v1alpha1.MachineImageUpdate) bool {
+func needShootsToAnyImageUpdate(updates []v1alpha1.MachineImageUpdate) bool {
 	for _, update := range updates {
 		c := update.Config
 		if c != nil && (len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0) {

@@ -80,8 +80,7 @@ func (f *Filter) keep(img ossync.SourceImage) bool {
 }
 
 func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedCloudProfile, shoots *gardenerv1beta1.ShootList, update v1alpha1.MachineImageUpdate) (ossync.VersionFilter, error) {
-	gcConfig := mcp.Spec.GarbageCollection
-	if gcConfig == nil || !gcConfig.Enabled {
+	if mcp.Spec.GarbageCollection == nil || !mcp.Spec.GarbageCollection.Enabled {
 		return nil, nil
 	}
 	// Garbage collection only removes machine image versions, so honor the
@@ -93,8 +92,8 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 	if update.Source.OCI == nil {
 		return nil, nil
 	}
-	if gcConfig.MaxAge.Duration < 0 {
-		return nil, fmt.Errorf("invalid garbage collection maxAge: %s", gcConfig.MaxAge.String())
+	if mcp.Spec.GarbageCollection.MaxAge.Duration < 0 {
+		return nil, fmt.Errorf("invalid garbage collection maxAge: %s", mcp.Spec.GarbageCollection.MaxAge.String())
 	}
 
 	registryClient, err := r.RegistryProviderFunc(update.Source.OCI.Registry)
@@ -116,7 +115,7 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 	return &Filter{
 		Tags:      tags,
 		Protected: protected,
-		Cutoff:    time.Now().Add(-gcConfig.MaxAge.Duration),
+		Cutoff:    time.Now().Add(-mcp.Spec.GarbageCollection.MaxAge.Duration),
 	}, nil
 }
 

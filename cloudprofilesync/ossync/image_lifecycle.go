@@ -55,7 +55,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		blocked[gc.NormalizeTag(v)] = struct{}{}
 	}
 
-	patterns := make([]versionPattern, 0, len(il.Config.AllowedVersionPatterns))
+	patterns := make(versionPatterns, 0, len(il.Config.AllowedVersionPatterns))
 	for _, p := range il.Config.AllowedVersionPatterns {
 		vp, err := parseVersionPattern(p)
 		if err != nil {
@@ -67,7 +67,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 
 	kept := make([]SourceImage, 0, len(images))
 	for _, img := range images {
-		if !isExcluded(img, blocked, patterns) {
+		if isIncluded(img, blocked, patterns) {
 			kept = append(kept, img)
 			continue
 		}
@@ -76,8 +76,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		}
 		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
 			"image", il.ImageName, "version", img.effectiveVersion())
-		img = il.deprecatedImage(img)
-		kept = append(kept, img)
+		kept = append(kept, il.deprecatedImage(img))
 	}
 	if len(kept) == 0 && len(images) > 0 {
 		il.Log.Info("all versions excluded by blocklist/allowlist; nothing written for this image",
@@ -107,32 +106,30 @@ func (il *ImageLifecycle) deprecatedImage(img SourceImage) SourceImage {
 	return img
 }
 
-// isExcluded reports whether an image is blocked or fails a non-empty allowlist.
-func isExcluded(img SourceImage, blocked map[string]struct{}, patterns []versionPattern) bool {
+// isIncluded reports whether an image is admitted: it is not blocked and, when
+// an allowlist is configured, matches at least one allowed pattern.
+func isIncluded(img SourceImage, blocked map[string]struct{}, patterns versionPatterns) bool {
 	if _, ok := blocked[img.Version]; ok {
-		return true
+		return false
 	}
 	if img.CleanVersion != "" {
 		if _, ok := blocked[img.CleanVersion]; ok {
-			return true
+			return false
 		}
 	}
-	if len(patterns) == 0 {
-		return false
-	}
-	return !matchesAnyPattern(img.effectiveVersion(), patterns)
+	return len(patterns) == 0 || patterns.matches(img.effectiveVersion())
 }
 
-// matchesAnyPattern reports whether version matches at least one pattern. A
-// version that cannot be parsed as semver matches nothing, so the allowlist acts
-// as a strict whitelist.
-func matchesAnyPattern(version string, patterns []versionPattern) bool {
+// versionPatterns is a set of allowed version patterns.
+type versionPatterns []versionPattern
+
+func (vps versionPatterns) matches(version string) bool {
 	parsed, err := semver.ParseTolerant(version)
 	if err != nil {
 		return false
 	}
-	for _, p := range patterns {
-		if p.matches(parsed) {
+	for _, vp := range vps {
+		if vp.matches(parsed) {
 			return true
 		}
 	}
@@ -149,7 +146,7 @@ type versionPattern struct {
 
 type patternComponent struct {
 	wildcard bool
-	value    uint64
+	value    int
 }
 
 // parseVersionPattern parses a pattern such as "2150.*" or "2150.1.0" into a
@@ -185,8 +182,8 @@ func parsePatternComponent(part string) (patternComponent, error) {
 	if part == "*" {
 		return patternComponent{wildcard: true}, nil
 	}
-	value, err := strconv.ParseUint(part, 10, 64)
-	if err != nil {
+	value, err := strconv.Atoi(part)
+	if err != nil || value < 0 || part != strconv.Itoa(value) {
 		return patternComponent{}, fmt.Errorf("component %q is neither %q nor a non-negative integer", part, "*")
 	}
 	return patternComponent{value: value}, nil
@@ -197,5 +194,5 @@ func (p versionPattern) matches(v semver.Version) bool {
 }
 
 func (c patternComponent) matches(v uint64) bool {
-	return c.wildcard || c.value == v
+	return c.wildcard || uint64(c.value) == v //nolint:gosec // value is validated to be non-negative in parsePatternComponent
 }
