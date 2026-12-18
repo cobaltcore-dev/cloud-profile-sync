@@ -17,16 +17,6 @@ type OpenStackProvider struct {
 	EnableCapabilities bool
 }
 
-func upsertRegion(regions []openstackv1alpha1.RegionIDMapping, name, id string) []openstackv1alpha1.RegionIDMapping {
-	for i := range regions {
-		if regions[i].Name == name {
-			regions[i].ID = id
-			return regions
-		}
-	}
-	return append(regions, openstackv1alpha1.RegionIDMapping{Name: name, ID: id})
-}
-
 func sortRegions(regions []openstackv1alpha1.RegionIDMapping) {
 	slices.SortFunc(regions, func(a, b openstackv1alpha1.RegionIDMapping) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
@@ -36,64 +26,50 @@ func sortRegions(regions []openstackv1alpha1.RegionIDMapping) {
 	})
 }
 
-func (p *OpenStackProvider) Configure(providerConfig *runtime.RawExtension, versions []ossync.SourceImage) (*runtime.RawExtension, error) {
-	// Only machineImages is decoded into the typed API; all other fields are kept as they are.
-	return ossync.UpdateMachineImages(providerConfig, func(machineImages []openstackv1alpha1.MachineImages) []openstackv1alpha1.MachineImages {
-		imageIndex := slices.IndexFunc(machineImages, func(m openstackv1alpha1.MachineImages) bool {
-			return m.Name == p.ImageName
-		})
-		if imageIndex == -1 {
-			imageIndex = len(machineImages)
-			machineImages = append(machineImages, openstackv1alpha1.MachineImages{
-				Name:     p.ImageName,
-				Versions: []openstackv1alpha1.MachineImageVersion{},
-			})
-		}
-		image := &machineImages[imageIndex]
+func upsertRegions(regions []openstackv1alpha1.RegionIDMapping, images []ossync.RegionImage) []openstackv1alpha1.RegionIDMapping {
+	for _, r := range images {
+		var region *openstackv1alpha1.RegionIDMapping
+		regions, region = ossync.FindOrAppend(regions,
+			func(m openstackv1alpha1.RegionIDMapping) bool { return m.Name == r.Region },
+			openstackv1alpha1.RegionIDMapping{Name: r.Region},
+		)
+		region.ID = r.ID
+	}
+	sortRegions(regions)
+	return regions
+}
 
-		existingVersions := make(map[string]int, len(image.Versions))
-		for i, v := range image.Versions {
-			existingVersions[v.Version] = i
-		}
+func (p *OpenStackProvider) Configure(providerConfig *runtime.RawExtension, versions []ossync.SourceImage) (*runtime.RawExtension, error) {
+	return ossync.UpdateMachineImages(providerConfig, func(machineImages []openstackv1alpha1.MachineImages) []openstackv1alpha1.MachineImages {
+		machineImages, image := ossync.FindOrAppend(machineImages,
+			func(m openstackv1alpha1.MachineImages) bool { return m.Name == p.ImageName },
+			openstackv1alpha1.MachineImages{Name: p.ImageName, Versions: []openstackv1alpha1.MachineImageVersion{}},
+		)
 
 		for _, src := range versions {
-			idx, exists := existingVersions[src.Version]
-			if !exists {
-				idx = len(image.Versions)
-				image.Versions = append(image.Versions, openstackv1alpha1.MachineImageVersion{
-					Version: src.Version,
-				})
-				existingVersions[src.Version] = idx
-			}
-			entry := &image.Versions[idx]
+			var entry *openstackv1alpha1.MachineImageVersion
+			image.Versions, entry = ossync.FindOrAppend(image.Versions,
+				func(v openstackv1alpha1.MachineImageVersion) bool { return v.Version == src.Version },
+				openstackv1alpha1.MachineImageVersion{Version: src.Version},
+			)
 
 			if p.EnableCapabilities && src.Capabilities != nil {
 				// validator.admission-openstack.extensions.gardener.cloud forbids both
 				// regions and capabilityFlavors on the same version entry.
 				entry.Regions = nil
 
-				flavorIdx := slices.IndexFunc(entry.CapabilityFlavors, func(f openstackv1alpha1.MachineImageFlavor) bool {
-					return ossync.CapabilitiesEqual(f.Capabilities, src.Capabilities)
-				})
-				if flavorIdx == -1 {
-					flavorIdx = len(entry.CapabilityFlavors)
-					entry.CapabilityFlavors = append(entry.CapabilityFlavors, openstackv1alpha1.MachineImageFlavor{
-						Capabilities: src.Capabilities,
-					})
-				}
-				flavor := &entry.CapabilityFlavors[flavorIdx]
-				for _, r := range src.Regions {
-					flavor.Regions = upsertRegion(flavor.Regions, r.Region, r.ID)
-				}
-				sortRegions(flavor.Regions)
+				var flavor *openstackv1alpha1.MachineImageFlavor
+				entry.CapabilityFlavors, flavor = ossync.FindOrAppend(entry.CapabilityFlavors,
+					func(f openstackv1alpha1.MachineImageFlavor) bool {
+						return ossync.CapabilitiesEqual(f.Capabilities, src.Capabilities)
+					},
+					openstackv1alpha1.MachineImageFlavor{Capabilities: src.Capabilities},
+				)
+				flavor.Regions = upsertRegions(flavor.Regions, src.Regions)
 			} else {
-				for _, r := range src.Regions {
-					entry.Regions = upsertRegion(entry.Regions, r.Region, r.ID)
-				}
-				sortRegions(entry.Regions)
+				entry.Regions = upsertRegions(entry.Regions, src.Regions)
 			}
 		}
-
 		return machineImages
 	})
 }
