@@ -211,25 +211,17 @@ func (iu *ImageUpdater) Apply(
 	}
 	sourceImages = filtered
 
-	imageIndex := slices.IndexFunc(machineImages, func(img gardenerv1beta1.MachineImage) bool {
-		return img.Name == iu.ImageName
-	})
-	if imageIndex == -1 {
-		machineImages = append(machineImages, gardenerv1beta1.MachineImage{Name: iu.ImageName})
-		imageIndex = len(machineImages) - 1
-	}
-	image := &machineImages[imageIndex]
+	machineImages, image := FindOrAppend(machineImages,
+		func(img gardenerv1beta1.MachineImage) bool { return img.Name == iu.ImageName },
+		gardenerv1beta1.MachineImage{Name: iu.ImageName},
+	)
 	if iu.UpdateStrategy != nil {
 		image.UpdateStrategy = iu.UpdateStrategy
 	}
-	existingVersions := make(map[string]int, len(image.Versions))
-	for idx, version := range image.Versions {
-		existingVersions[version.Version] = idx
-	}
 	for _, src := range sourceImages {
-		iu.upsertLegacyVersion(image, existingVersions, src)
+		iu.upsertLegacyVersion(image, src)
 		if iu.EnableCapabilities && src.CleanVersion != "" {
-			iu.upsertCleanVersion(image, existingVersions, src)
+			iu.upsertCleanVersion(image, src)
 		}
 	}
 
@@ -243,62 +235,43 @@ func (iu *ImageUpdater) Apply(
 	return machineImages, providerConfig, nil
 }
 
-func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage, existingVersions map[string]int, src SourceImage) {
-	if idx, exists := existingVersions[src.Version]; exists {
-		v := &image.Versions[idx]
-		v.Architectures = src.Architectures
-		v.Classification = src.Classification                          //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		v.ExpirationDate = iu.resolveExpiration(src, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		v.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
-		return
-	}
+func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage, src SourceImage) {
 	// Moving this check to filterImages() would break the core architectural goal of GEP-33
 	// as it intentionally decouples the OCI registry tag from the semantic OS version.
 	// In the future, teams might push images with tags like build-0849f313 or 2026-06-release;
 	// as long as CleanVersion is a valid SemVer (e.g., 2262.0.0), the extension routes to it.
+	// A non-semver tag can never match an existing entry, as Gardener rejects such versions.
 	if _, parseErr := semver.Parse(src.Version); parseErr != nil {
 		iu.Log.V(1).Info("skipping legacy entry in spec.machineImages because original tag is not valid semver", "version", src.Version)
 		return
 	}
-	image.Versions = append(image.Versions, gardenerv1beta1.MachineImageVersion{
-		ExpirableVersion: gardenerv1beta1.ExpirableVersion{
-			Version:        src.Version,
-			Classification: src.Classification, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			ExpirationDate: src.ExpirationDate, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		},
-		Architectures:  src.Architectures,
-		InPlaceUpdates: buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate),
-	})
-	existingVersions[src.Version] = len(image.Versions) - 1
+	var v *gardenerv1beta1.MachineImageVersion
+	image.Versions, v = FindOrAppend(image.Versions,
+		func(v gardenerv1beta1.MachineImageVersion) bool { return v.Version == src.Version },
+		gardenerv1beta1.MachineImageVersion{Version: src.Version},
+	)
+	v.Architectures = src.Architectures
+	v.Classification = src.Classification                          //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+	v.ExpirationDate = iu.resolveExpiration(src, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+	v.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
 }
 
 // upsertCleanVersion writes or updates the clean semantic version entry (GEP-33 dual-write).
-// When CleanVersion == Version the entry was already registered by upsertLegacyVersion;
-// the existing-entry branch merges the capability flavor without re-writing other fields.
-func (iu *ImageUpdater) upsertCleanVersion(image *gardenerv1beta1.MachineImage, existingVersions map[string]int, src SourceImage) {
-	if idx, exists := existingVersions[src.CleanVersion]; exists {
-		existing := &image.Versions[idx]
-		for _, arch := range src.Architectures {
-			if !slices.Contains(existing.Architectures, arch) {
-				existing.Architectures = append(existing.Architectures, arch)
-			}
+// When CleanVersion == Version the entry was already registered by upsertLegacyVersion,
+// so the capability flavor is merged into it.
+func (iu *ImageUpdater) upsertCleanVersion(image *gardenerv1beta1.MachineImage, src SourceImage) {
+	var v *gardenerv1beta1.MachineImageVersion
+	image.Versions, v = FindOrAppend(image.Versions,
+		func(v gardenerv1beta1.MachineImageVersion) bool { return v.Version == src.CleanVersion },
+		gardenerv1beta1.MachineImageVersion{Version: src.CleanVersion},
+	)
+	for _, arch := range src.Architectures {
+		if !slices.Contains(v.Architectures, arch) {
+			v.Architectures = append(v.Architectures, arch)
 		}
-		existing.Classification = src.Classification                                 //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		existing.ExpirationDate = iu.resolveExpiration(src, existing.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		existing.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
-		existing.CapabilityFlavors = mergeCapabilityFlavor(existing.CapabilityFlavors, src.Capabilities)
-		return
 	}
-	v := gardenerv1beta1.MachineImageVersion{
-		ExpirableVersion: gardenerv1beta1.ExpirableVersion{
-			Version:        src.CleanVersion,
-			Classification: src.Classification, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			ExpirationDate: src.ExpirationDate, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-		},
-		Architectures:     slices.Clone(src.Architectures),
-		CapabilityFlavors: mergeCapabilityFlavor(nil, src.Capabilities),
-		InPlaceUpdates:    buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate),
-	}
-	image.Versions = append(image.Versions, v)
-	existingVersions[src.CleanVersion] = len(image.Versions) - 1
+	v.Classification = src.Classification                          //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+	v.ExpirationDate = iu.resolveExpiration(src, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+	v.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
+	v.CapabilityFlavors = mergeCapabilityFlavor(v.CapabilityFlavors, src.Capabilities)
 }

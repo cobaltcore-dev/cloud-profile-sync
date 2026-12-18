@@ -89,3 +89,35 @@ func TestUpdateMachineImages(t *testing.T) {
 		})
 	}
 }
+
+func TestFindOrAppend(t *testing.T) {
+	byName := func(name string) func(testImage) bool {
+		return func(i testImage) bool { return i.Name == name }
+	}
+
+	images := []testImage{{Name: "a"}, {Name: "b"}}
+
+	images, b := FindOrAppend(images, byName("b"), testImage{Name: "b"})
+	if len(images) != 2 {
+		t.Fatalf("existing element: got %d elements, want 2", len(images))
+	}
+	b.Versions = append(b.Versions, "1.0.0")
+	if len(images[1].Versions) != 1 {
+		t.Error("pointer to existing element does not alias the slice element")
+	}
+
+	images, c := FindOrAppend(images, byName("c"), testImage{Name: "c"})
+	if len(images) != 3 || images[2].Name != "c" {
+		t.Fatalf("missing element: got %+v, want c appended", images)
+	}
+	c.Versions = append(c.Versions, "2.0.0")
+	if len(images[2].Versions) != 1 {
+		t.Error("pointer to appended element does not alias the slice element")
+	}
+
+	var empty []testImage
+	empty, first := FindOrAppend(empty, byName("x"), testImage{Name: "x"})
+	if len(empty) != 1 || first.Name != "x" {
+		t.Errorf("nil slice: got %+v, want [x]", empty)
+	}
+}

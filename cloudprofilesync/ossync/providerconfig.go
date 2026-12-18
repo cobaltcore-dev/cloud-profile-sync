@@ -5,6 +5,7 @@ package ossync
 
 import (
 	"encoding/json"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -41,4 +42,15 @@ func UpdateMachineImages[T any](providerConfig *runtime.RawExtension, update fun
 		return nil, err
 	}
 	return &runtime.RawExtension{Raw: raw}, nil
+}
+
+// FindOrAppend returns a pointer to the first element of items matching match. If none matches,
+// newItem is appended first. The returned pointer is only valid until items is appended to again.
+func FindOrAppend[T any](items []T, match func(T) bool, newItem T) (updated []T, item *T) {
+	i := slices.IndexFunc(items, match)
+	if i == -1 {
+		items = append(items, newItem)
+		i = len(items) - 1
+	}
+	return items, &items[i]
 }

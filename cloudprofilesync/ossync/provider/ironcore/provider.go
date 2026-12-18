@@ -22,17 +22,10 @@ type IroncoreProvider struct {
 func (p *IroncoreProvider) Configure(pc *runtime.RawExtension, versions []ossync.SourceImage) (*runtime.RawExtension, error) {
 	// Only machineImages is decoded into the typed API; all other fields are kept as they are.
 	return ossync.UpdateMachineImages(pc, func(machineImages []v1alpha1.MachineImages) []v1alpha1.MachineImages {
-		imageIndex := slices.IndexFunc(machineImages, func(m v1alpha1.MachineImages) bool {
-			return m.Name == p.ImageName
-		})
-		if imageIndex == -1 {
-			imageIndex = len(machineImages)
-			machineImages = append(machineImages, v1alpha1.MachineImages{
-				Name:     p.ImageName,
-				Versions: []v1alpha1.MachineImageVersion{},
-			})
-		}
-		image := &machineImages[imageIndex]
+		machineImages, image := ossync.FindOrAppend(machineImages,
+			func(m v1alpha1.MachineImages) bool { return m.Name == p.ImageName },
+			v1alpha1.MachineImages{Name: p.ImageName, Versions: []v1alpha1.MachineImageVersion{}},
+		)
 
 		existingVersions := make(map[string]int, len(image.Versions))
 		for i, v := range image.Versions {
@@ -44,17 +37,12 @@ func (p *IroncoreProvider) Configure(pc *runtime.RawExtension, versions []ossync
 
 			// Always write the legacy flat entry keyed by the full tag.
 			for _, arch := range src.Architectures {
-				archCopy := arch
-				alreadyPresent := slices.ContainsFunc(image.Versions, func(v v1alpha1.MachineImageVersion) bool {
-					return v.Image == ref && v.Architecture != nil && *v.Architecture == arch
-				})
-				if !alreadyPresent {
-					image.Versions = append(image.Versions, v1alpha1.MachineImageVersion{
-						Version:      src.Version,
-						Image:        ref,
-						Architecture: &archCopy,
-					})
-				}
+				image.Versions, _ = ossync.FindOrAppend(image.Versions,
+					func(v v1alpha1.MachineImageVersion) bool {
+						return v.Image == ref && v.Architecture != nil && *v.Architecture == arch
+					},
+					v1alpha1.MachineImageVersion{Version: src.Version, Image: ref, Architecture: &arch},
+				)
 			}
 
 			// When capabilities are enabled and the image carries capability metadata,
