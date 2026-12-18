@@ -44,7 +44,7 @@ func (m *MockProvider) Configure(cpSpec *gardenerv1beta1.CloudProfileSpec, versi
 	return nil
 }
 
-const registryAddr = "127.0.0.1:48080"
+const registryAddr = "127.0.0.1:48082"
 
 var (
 	mockSource MockSource
