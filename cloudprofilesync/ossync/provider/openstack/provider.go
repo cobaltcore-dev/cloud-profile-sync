@@ -4,7 +4,6 @@ package openstack
 
 import (
 	"cmp"
-	"encoding/json"
 	"slices"
 
 	openstackv1alpha1 "github.com/gardener/gardener-extension-provider-openstack/pkg/apis/openstack/v1alpha1"
@@ -38,71 +37,63 @@ func sortRegions(regions []openstackv1alpha1.RegionIDMapping) {
 }
 
 func (p *OpenStackProvider) Configure(providerConfig *runtime.RawExtension, versions []ossync.SourceImage) (*runtime.RawExtension, error) {
-	var cfg openstackv1alpha1.CloudProfileConfig
-	if providerConfig != nil {
-		if err := json.Unmarshal(providerConfig.Raw, &cfg); err != nil {
-			return nil, err
-		}
-	}
-
-	imageIndex := slices.IndexFunc(cfg.MachineImages, func(m openstackv1alpha1.MachineImages) bool {
-		return m.Name == p.ImageName
-	})
-	if imageIndex == -1 {
-		imageIndex = len(cfg.MachineImages)
-		cfg.MachineImages = append(cfg.MachineImages, openstackv1alpha1.MachineImages{
-			Name:     p.ImageName,
-			Versions: []openstackv1alpha1.MachineImageVersion{},
+	// Only machineImages is decoded into the typed API; all other fields are kept as they are.
+	return ossync.UpdateMachineImages(providerConfig, func(machineImages []openstackv1alpha1.MachineImages) []openstackv1alpha1.MachineImages {
+		imageIndex := slices.IndexFunc(machineImages, func(m openstackv1alpha1.MachineImages) bool {
+			return m.Name == p.ImageName
 		})
-	}
-	image := &cfg.MachineImages[imageIndex]
-
-	existingVersions := make(map[string]int, len(image.Versions))
-	for i, v := range image.Versions {
-		existingVersions[v.Version] = i
-	}
-
-	for _, src := range versions {
-		idx, exists := existingVersions[src.Version]
-		if !exists {
-			idx = len(image.Versions)
-			image.Versions = append(image.Versions, openstackv1alpha1.MachineImageVersion{
-				Version: src.Version,
+		if imageIndex == -1 {
+			imageIndex = len(machineImages)
+			machineImages = append(machineImages, openstackv1alpha1.MachineImages{
+				Name:     p.ImageName,
+				Versions: []openstackv1alpha1.MachineImageVersion{},
 			})
-			existingVersions[src.Version] = idx
 		}
-		entry := &image.Versions[idx]
+		image := &machineImages[imageIndex]
 
-		if p.EnableCapabilities && src.Capabilities != nil {
-			// validator.admission-openstack.extensions.gardener.cloud forbids both
-			// regions and capabilityFlavors on the same version entry.
-			entry.Regions = nil
+		existingVersions := make(map[string]int, len(image.Versions))
+		for i, v := range image.Versions {
+			existingVersions[v.Version] = i
+		}
 
-			flavorIdx := slices.IndexFunc(entry.CapabilityFlavors, func(f openstackv1alpha1.MachineImageFlavor) bool {
-				return ossync.CapabilitiesEqual(f.Capabilities, src.Capabilities)
-			})
-			if flavorIdx == -1 {
-				flavorIdx = len(entry.CapabilityFlavors)
-				entry.CapabilityFlavors = append(entry.CapabilityFlavors, openstackv1alpha1.MachineImageFlavor{
-					Capabilities: src.Capabilities,
+		for _, src := range versions {
+			idx, exists := existingVersions[src.Version]
+			if !exists {
+				idx = len(image.Versions)
+				image.Versions = append(image.Versions, openstackv1alpha1.MachineImageVersion{
+					Version: src.Version,
 				})
+				existingVersions[src.Version] = idx
 			}
-			flavor := &entry.CapabilityFlavors[flavorIdx]
-			for _, r := range src.Regions {
-				flavor.Regions = upsertRegion(flavor.Regions, r.Region, r.ID)
-			}
-			sortRegions(flavor.Regions)
-		} else {
-			for _, r := range src.Regions {
-				entry.Regions = upsertRegion(entry.Regions, r.Region, r.ID)
-			}
-			sortRegions(entry.Regions)
-		}
-	}
+			entry := &image.Versions[idx]
 
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return &runtime.RawExtension{Raw: raw}, nil
+			if p.EnableCapabilities && src.Capabilities != nil {
+				// validator.admission-openstack.extensions.gardener.cloud forbids both
+				// regions and capabilityFlavors on the same version entry.
+				entry.Regions = nil
+
+				flavorIdx := slices.IndexFunc(entry.CapabilityFlavors, func(f openstackv1alpha1.MachineImageFlavor) bool {
+					return ossync.CapabilitiesEqual(f.Capabilities, src.Capabilities)
+				})
+				if flavorIdx == -1 {
+					flavorIdx = len(entry.CapabilityFlavors)
+					entry.CapabilityFlavors = append(entry.CapabilityFlavors, openstackv1alpha1.MachineImageFlavor{
+						Capabilities: src.Capabilities,
+					})
+				}
+				flavor := &entry.CapabilityFlavors[flavorIdx]
+				for _, r := range src.Regions {
+					flavor.Regions = upsertRegion(flavor.Regions, r.Region, r.ID)
+				}
+				sortRegions(flavor.Regions)
+			} else {
+				for _, r := range src.Regions {
+					entry.Regions = upsertRegion(entry.Regions, r.Region, r.ID)
+				}
+				sortRegions(entry.Regions)
+			}
+		}
+
+		return machineImages
+	})
 }

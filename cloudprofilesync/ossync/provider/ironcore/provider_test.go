@@ -229,4 +229,42 @@ var _ = Describe("IroncoreProvider", func() {
 			Expect(providerConfig.MachineImages[0].Versions[0].CapabilityFlavors).To(BeEmpty())
 		})
 	})
+
+	Describe("other providerConfig fields", func() {
+		It("should preserve all fields other than machineImages verbatim", func() {
+			others := map[string]string{
+				"apiVersion":      `"metal.provider.extensions.gardener.cloud/v1alpha1"`,
+				"kind":            `"CloudProfileConfig"`,
+				"regionConfigs":   `[{"name":"region-1","server":"https://api.region-1.example.com","certificateAuthorityData":"Y2E=","futureRegionField":true}]`,
+				"machineTypes":    `[{"name":"baremetal","serverLabels":{}}]`,
+				"someFutureField": `{"nested":[1,2,3]}`,
+			}
+			in := `{"machineImages":[{"name":"other","versions":[{"version":"1.0.0","image":"registry.io/other:1.0.0"}]}]`
+			for k, v := range others {
+				in += `,"` + k + `":` + v
+			}
+			in += `}`
+
+			pc := configure(legacyProvider, &runtime.RawExtension{Raw: []byte(in)},
+				[]ossync.SourceImage{{Version: "v1.0.0", Architectures: []string{"amd64"}}})
+
+			var out map[string]json.RawMessage
+			Expect(json.Unmarshal(pc.Raw, &out)).To(Succeed())
+			for k, want := range others {
+				Expect(string(out[k])).To(Equal(want), "field %q", k)
+			}
+
+			var providerConfig v1alpha1.CloudProfileConfig
+			Expect(json.Unmarshal(pc.Raw, &providerConfig)).To(Succeed())
+			Expect(providerConfig.MachineImages).To(HaveLen(2))
+			Expect(providerConfig.MachineImages[0].Name).To(Equal("other"))
+			Expect(providerConfig.MachineImages[1].Name).To(Equal("test"))
+			Expect(providerConfig.MachineImages[1].Versions).To(HaveLen(1))
+		})
+
+		It("should return an error for a malformed providerConfig", func() {
+			_, err := legacyProvider.Configure(&runtime.RawExtension{Raw: []byte("{not json")}, nil)
+			Expect(err).To(HaveOccurred())
+		})
+	})
 })

@@ -165,6 +165,53 @@ func TestConfigureLeavesOtherImagesUntouched(t *testing.T) {
 	}
 }
 
+// Configure keeps all providerConfig fields other than machineImages verbatim,
+// including fields unknown to the vendored CloudProfileConfig type.
+func TestConfigurePreservesOtherFields(t *testing.T) {
+	p := &OpenStackProvider{ImageName: imageName}
+	others := map[string]string{
+		"apiVersion":                 `"openstack.provider.extensions.gardener.cloud/v1alpha1"`,
+		"kind":                       `"CloudProfileConfig"`,
+		"constraints":                `{"floatingPools":[{"name":"public-*","region":"region-1"}],"loadBalancerProviders":[{"name":"lb-provider"}]}`,
+		"keystoneURLs":               `[{"region":"region-1","url":"https://keystone.region-1.example.com/v3"}]`,
+		"dnsServers":                 `["192.0.2.1"]`,
+		"useSNAT":                    `false`,
+		"rescanBlockStorageOnResize": `true`,
+		"rootDiskAvailabilityZone":   `"region-1a"`,
+		"someFutureField":            `{"nested":[1,2,3]}`,
+	}
+	in := `{"machineImages":[{"name":"coreos","versions":[{"version":"1.0.0","image":"coreos-1"}]}]`
+	for k, v := range others {
+		in += `,"` + k + `":` + v
+	}
+	in += `}`
+
+	pc, err := p.Configure(&runtime.RawExtension{Raw: []byte(in)}, []ossync.SourceImage{
+		{Version: testVersion, Regions: []ossync.RegionImage{{Region: "region-1", ID: "uuid-1"}}},
+	})
+	if err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(pc.Raw, &out); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	for k, want := range others {
+		if got := string(out[k]); got != want {
+			t.Errorf("field %q: got %s, want %s", k, got, want)
+		}
+	}
+
+	cfg := parseConfig(t, pc)
+	if findImage(cfg, "coreos") == nil {
+		t.Error("existing image coreos was dropped")
+	}
+	if img := findImage(cfg, imageName); img == nil || findVersion(img, testVersion) == nil {
+		t.Errorf("version %s of %s not added: %+v", testVersion, imageName, cfg.MachineImages)
+	}
+}
+
 // Configure returns an error for a malformed ProviderConfig.
 func TestConfigureReturnsErrorOnInvalidConfig(t *testing.T) {
 	p := &OpenStackProvider{ImageName: imageName}
