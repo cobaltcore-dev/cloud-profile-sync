@@ -65,7 +65,7 @@ func EarliestTime(a, b *metav1.Time) *metav1.Time {
 
 // RegionImage is the image identifier for a single version in a single region.
 type RegionImage struct {
-	// Region is the name of the region (e.g. "eu-de-1").
+	// Region is the name of the region (e.g. "region-1").
 	Region string
 	// ID is the image identifier in that region (e.g. a Glance image UUID).
 	ID string

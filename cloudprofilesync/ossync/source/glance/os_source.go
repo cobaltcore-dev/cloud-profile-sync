@@ -43,7 +43,7 @@ type Result[T any] struct {
 // GlanceParams configures discovery of public gardenlinux images from OpenStack Glance.
 type GlanceParams struct {
 	// AuthURLFormat is the Keystone endpoint format string with a single "%s" verb for
-	// the region, e.g. "https://identity-3.%s.cloud.sap/v3".
+	// the region, e.g. "https://keystone.%s.example.com/v3".
 	AuthURLFormat string
 
 	Regions []string

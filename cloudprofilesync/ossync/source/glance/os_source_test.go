@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	testRegion  = "eu-de-1"
+	testRegion  = "region-1"
 	testVersion = "2150.8.0"
 	// stdImage and usiImage are the standard and _usi variants of the same version.
 	stdImage = "gardenlinux-openstack-gardener_prod-amd64-2150.8.0-40f62d58"
@@ -330,7 +330,7 @@ func TestGetVersionsVersionOffsetOutOfBounds(t *testing.T) {
 func newTestGlance(t *testing.T, params GlanceParams, imgsByRegion map[string][]images.Image) *Glance {
 	t.Helper()
 	if params.AuthURLFormat == "" {
-		params.AuthURLFormat = "https://identity-3.%s.cloud.sap/v3"
+		params.AuthURLFormat = "https://keystone.%s.example.com/v3"
 	}
 	g, err := NewGlance(params, logr.Discard())
 	if err != nil {

@@ -16,8 +16,8 @@ import (
 const (
 	imageName   = "gardenlinux"
 	testVersion = "2150.8.0"
-	regionDE    = "eu-de-1"
-	regionNL    = "eu-nl-1"
+	region1     = "region1"
+	region2     = "region2"
 )
 
 // Configure creates the image, version, and regions from an empty config.
@@ -29,8 +29,8 @@ func TestConfigureCreatesEntryFromEmpty(t *testing.T) {
 		{
 			Version: testVersion,
 			Regions: []ossync.RegionImage{
-				{Region: regionDE, ID: "uuid-de-1"},
-				{Region: regionNL, ID: "uuid-nl-1"},
+				{Region: region1, ID: "uuid-de-1"},
+				{Region: region2, ID: "uuid-nl-1"},
 			},
 		},
 	})
@@ -62,7 +62,7 @@ func TestConfigureMergesIntoExistingImage(t *testing.T) {
 				Versions: []openstackv1alpha1.MachineImageVersion{
 					{
 						Version: "2000.0.0",
-						Regions: []openstackv1alpha1.RegionIDMapping{{Name: regionDE, ID: "old-uuid"}},
+						Regions: []openstackv1alpha1.RegionIDMapping{{Name: region1, ID: "old-uuid"}},
 					},
 				},
 			},
@@ -70,7 +70,7 @@ func TestConfigureMergesIntoExistingImage(t *testing.T) {
 	})
 
 	pc, err := p.Configure(spec, []ossync.SourceImage{
-		{Version: testVersion, Regions: []ossync.RegionImage{{Region: regionDE, ID: "new-uuid"}}},
+		{Version: testVersion, Regions: []ossync.RegionImage{{Region: region1, ID: "new-uuid"}}},
 	})
 	if err != nil {
 		t.Fatalf("Configure: %v", err)
@@ -100,7 +100,7 @@ func TestConfigureUpdatesExistingRegionID(t *testing.T) {
 				Versions: []openstackv1alpha1.MachineImageVersion{
 					{
 						Version: testVersion,
-						Regions: []openstackv1alpha1.RegionIDMapping{{Name: regionDE, ID: "stale-uuid"}},
+						Regions: []openstackv1alpha1.RegionIDMapping{{Name: region1, ID: "stale-uuid"}},
 					},
 				},
 			},
@@ -112,8 +112,8 @@ func TestConfigureUpdatesExistingRegionID(t *testing.T) {
 		{
 			Version: testVersion,
 			Regions: []ossync.RegionImage{
-				{Region: regionDE, ID: "rebuilt-uuid"},
-				{Region: regionNL, ID: "uuid-nl-1"},
+				{Region: region1, ID: "rebuilt-uuid"},
+				{Region: region2, ID: "uuid-nl-1"},
 			},
 		},
 	})
@@ -127,11 +127,11 @@ func TestConfigureUpdatesExistingRegionID(t *testing.T) {
 		t.Fatalf("version %s missing", testVersion)
 	}
 	if len(v.Regions) != 2 {
-		t.Fatalf("got %d regions, want 2 (%s must not be duplicated): %+v", len(v.Regions), regionDE, v.Regions)
+		t.Fatalf("got %d regions, want 2 (%s must not be duplicated): %+v", len(v.Regions), region1, v.Regions)
 	}
 	for _, r := range v.Regions {
-		if r.Name == regionDE && r.ID != "rebuilt-uuid" {
-			t.Errorf("%s ID = %q, want rebuilt-uuid (stale mapping must be updated)", regionDE, r.ID)
+		if r.Name == region1 && r.ID != "rebuilt-uuid" {
+			t.Errorf("%s ID = %q, want rebuilt-uuid (stale mapping must be updated)", region1, r.ID)
 		}
 	}
 }
@@ -149,7 +149,7 @@ func TestConfigureLeavesOtherImagesUntouched(t *testing.T) {
 	})
 
 	pc, err := p.Configure(spec, []ossync.SourceImage{
-		{Version: testVersion, Regions: []ossync.RegionImage{{Region: regionDE, ID: "uuid"}}},
+		{Version: testVersion, Regions: []ossync.RegionImage{{Region: region1, ID: "uuid"}}},
 	})
 	if err != nil {
 		t.Fatalf("Configure: %v", err)

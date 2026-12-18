@@ -46,7 +46,7 @@ func tarWith(t *testing.T, name, body string) []byte {
 
 const testProvidersYAML = `
 providers:
-- name: converged-cloud
+- name: example-provider
   versions:
   - version: 1.31.4
     classification: supported
@@ -309,7 +309,7 @@ func TestParseProviderVersions(t *testing.T) {
 		{
 			name:       "selects the configured provider",
 			raw:        testProvidersYAML,
-			provider:   "converged-cloud",
+			provider:   "example-provider",
 			wantCount:  3,
 			wantExpiry: true,
 		},
@@ -362,7 +362,7 @@ func TestFetchKubernetesVersionsBlob(t *testing.T) {
 				pushArtifactWithVersionsBlob(t, addr, "blob-ok", "v1.0.0", "v1.100.0")
 			},
 			repo:    "blob-ok",
-			wantStr: "converged-cloud",
+			wantStr: "example-provider",
 		},
 		{
 			name: "errors when kubernetes-version-data resource is absent",
@@ -408,7 +408,7 @@ component:
 			src := &LandscapeKubernetesSource{
 				log:      logr.Discard(),
 				ociRepo:  ociRepo,
-				provider: "converged-cloud",
+				provider: "example-provider",
 			}
 			raw, err := src.fetchKubernetesVersionsBlob(context.Background(), "v1.0.0")
 			if tc.wantErr != "" {
@@ -444,7 +444,7 @@ func TestFetchVersions_EndToEnd(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 
 	versions, err := src.FetchVersions(context.Background(), new("v1.100.0"))
@@ -488,7 +488,7 @@ func TestFetchVersions_NoMatchingTag(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 	_, err = src.FetchVersions(context.Background(), new("v1.999.0"))
 	if err == nil || !strings.Contains(err.Error(), "no RBSC tag found") {
@@ -570,7 +570,7 @@ component:
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 	versions, err := src.FetchVersions(context.Background(), new("v1.100.0"))
 	if err != nil {
@@ -601,7 +601,7 @@ func TestTagForGardenerVersion_Found(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 	tag, err := src.TagForGardenerVersion(context.Background(), "v1.100.0")
 	if err != nil {
@@ -629,7 +629,7 @@ func TestTagForGardenerVersion_NotFound(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 	_, err = src.TagForGardenerVersion(context.Background(), "v1.999.0")
 	if err == nil || !strings.Contains(err.Error(), "no RBSC tag found") {
@@ -655,7 +655,7 @@ func TestTagForGardenerVersion_MinorMatch(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 	tag, err := src.TagForGardenerVersion(context.Background(), "v1.100.0")
 	if err != nil {
@@ -709,7 +709,7 @@ component:
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 
 	versions, err := src.FetchVersions(context.Background(), new("v1.100.0"))
@@ -784,7 +784,7 @@ func TestFetchVersions_EmptyGardenerVersionFallsBackToLatest(t *testing.T) {
 	src := &LandscapeKubernetesSource{
 		log:      logr.Discard(),
 		ociRepo:  ociRepo,
-		provider: "converged-cloud",
+		provider: "example-provider",
 	}
 
 	versions, err := src.FetchVersions(context.Background(), nil)
