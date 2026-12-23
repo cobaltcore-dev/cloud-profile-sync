@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/gc"
 )
 
 // ImageLifecycle applies the version classification pipeline to the source
@@ -39,6 +38,46 @@ type ImageLifecycle struct {
 	Now time.Time
 }
 
+func (il *ImageLifecycle) stabilizationEnabled() bool {
+	return il.Config != nil && il.Config.Classification != nil &&
+		il.Config.Classification.StabilizationPeriod != nil && il.Config.Classification.StabilizationPeriod.Duration > 0
+}
+
+// FilterByStabilization withholds versions that were published less than the
+// configured StabilizationPeriod ago, so a landscape can lag the registry by a
+// fixed delay. It is a no-op when the period is unset or not positive.
+//
+// A version referenced by a Shoot is always kept so a Shoot never loses sight of
+// its image. Versions already present in the CloudProfile are unaffected by
+// withholding: the updater only upserts, it never removes. Every image has a
+// PublishedAt (guaranteed by every Source); should one be missing anyway,
+// it is withheld rather than admitted unaged.
+func (il *ImageLifecycle) FilterByStabilization(images []SourceImage) []SourceImage {
+	if !il.stabilizationEnabled() {
+		return images
+	}
+	period := il.Config.Classification.StabilizationPeriod.Duration
+
+	cutoff := il.Now.Add(-period)
+	kept := make([]SourceImage, 0, len(images))
+	withheld := 0
+	for _, img := range images {
+		tooYoung := img.PublishedAt.IsZero() || img.PublishedAt.After(cutoff)
+		if tooYoung && !il.isReferenced(img) {
+			withheld++
+			il.Log.V(1).Info("withholding version within stabilization period", "image", il.ImageName,
+				"version", img.effectiveVersion(), "publishedAt", img.PublishedAt, "stabilizationPeriod", period.String())
+			continue
+		}
+		kept = append(kept, img)
+	}
+	if withheld > 0 {
+		il.Log.Info("withheld versions by stabilization period", "image", il.ImageName,
+			"stabilizationPeriod", period.String(), "withheld", withheld)
+	}
+	return kept
+}
+
 // FilterByBlocklist removes versions that are blocked or do not match the
 // allowlist. A version that is excluded but still referenced by a Shoot is not
 // dropped: it is kept with Classification force-set to Deprecated and
@@ -52,7 +91,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 
 	blocked := make(map[string]struct{}, len(il.Config.BlockedVersions))
 	for _, v := range il.Config.BlockedVersions {
-		blocked[gc.NormalizeTag(v)] = struct{}{}
+		blocked[NormalizeTag(v)] = struct{}{}
 	}
 
 	patterns := make(versionPatterns, 0, len(il.Config.AllowedVersionPatterns))

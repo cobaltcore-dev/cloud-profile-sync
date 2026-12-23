@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/blang/semver/v4"
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
@@ -37,6 +39,10 @@ type SourceImage struct {
 	// OpenStack Glance image UUID) for this version. It is nil for sources whose
 	// images are not region-specific (e.g. OCI).
 	Regions []RegionImage
+	// PublishedAt is when the version was published to the source (registry push
+	// time for OCI, image creation time for Glance). It is required: every Source
+	// sets it on every image it returns, so everything downstream can rely on it.
+	PublishedAt time.Time
 	// Classification is the lifecycle state of the image version. Nil means unset (supported).
 	Classification *gardenerv1beta1.VersionClassification
 	// ExpirationDate is the date after which the version should no longer be used.
@@ -46,6 +52,13 @@ type SourceImage struct {
 	// CloudProfile is normally preserved, but for a ForceExpire image the earlier
 	// of the two wins, so the version expires no later than ExpirationDate.
 	ForceExpire bool
+}
+
+// NormalizeTag converts a registry tag into SourceImage.Version space (helm
+// convention: "_" -> "+"), so registry tags and Shoot-referenced or configured
+// versions are compared in the same form.
+func NormalizeTag(tag string) string {
+	return strings.ReplaceAll(tag, "_", "+")
 }
 
 // EarliestTime returns the earlier of two optional timestamps. A nil value means
@@ -80,6 +93,9 @@ func (s SourceImage) effectiveVersion() string {
 }
 
 type Source interface {
+	// GetVersions returns the versions available in the source. Every returned
+	// image has PublishedAt set: a source skips images it cannot date, and fails
+	// if it cannot date any of them.
 	GetVersions(ctx context.Context) ([]SourceImage, error)
 }
 

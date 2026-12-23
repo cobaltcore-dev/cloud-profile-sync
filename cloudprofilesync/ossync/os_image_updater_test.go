@@ -929,3 +929,11 @@ var _ = Describe("ImageUpdater", func() {
 		})
 	})
 })
+
+var _ = DescribeTable("NormalizeTag", func(tag, want string) {
+	Expect(ossync.NormalizeTag(tag)).To(Equal(want))
+},
+	Entry("plain version", "1.0.0", "1.0.0"),
+	Entry("registry tag with underscore build metadata", "1.0.0_rc1", "1.0.0+rc1"),
+	Entry("every underscore", "no_underscores_here", "no+underscores+here"),
+)

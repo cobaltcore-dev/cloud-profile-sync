@@ -12,6 +12,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync"
@@ -228,6 +229,131 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 		It("does not log for an empty source", func() {
 			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"9999.*"}})
 			Expect(lc.FilterByBlocklist(nil)).To(BeEmpty())
+			Expect(logs()).To(BeEmpty())
+		})
+	})
+})
+
+var _ = Describe("ImageLifecycle.FilterByStabilization", func() {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	week := 7 * 24 * time.Hour
+
+	publishedAgo := func(d time.Duration) time.Time {
+		return now.Add(-d)
+	}
+
+	versionsOf := func(images []ossync.SourceImage) []string {
+		out := make([]string, 0, len(images))
+		for _, img := range images {
+			out = append(out, img.Version)
+		}
+		return out
+	}
+
+	newLifecycle := func(cfg *v1alpha1.MachineImageConfig, referenced ...string) (*ossync.ImageLifecycle, func() string) {
+		var logs strings.Builder
+		log := funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{})
+		ref := make(map[string]struct{}, len(referenced))
+		for _, r := range referenced {
+			ref[r] = struct{}{}
+		}
+		return &ossync.ImageLifecycle{Log: log, Config: cfg, ImageName: "test", Referenced: ref, Now: now}, logs.String
+	}
+
+	withPeriod := func(d time.Duration) *v1alpha1.MachineImageConfig {
+		return &v1alpha1.MachineImageConfig{Classification: &v1alpha1.ClassificationConfig{
+			StabilizationPeriod: &metav1.Duration{Duration: d},
+		}}
+	}
+
+	Describe("no-op cases", func() {
+		// Publish times must not matter when stabilization is off.
+		images := []ossync.SourceImage{
+			{Version: "1.0.0"},
+			{Version: "2.0.0", PublishedAt: publishedAgo(time.Minute)},
+		}
+		want := []string{"1.0.0", "2.0.0"}
+
+		It("passes everything through for a nil config", func() {
+			lc, _ := newLifecycle(nil)
+			Expect(versionsOf(lc.FilterByStabilization(images))).To(Equal(want))
+		})
+
+		It("passes everything through when classification is unset", func() {
+			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{})
+			Expect(versionsOf(lc.FilterByStabilization(images))).To(Equal(want))
+		})
+
+		It("passes everything through when the period is unset", func() {
+			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{Classification: &v1alpha1.ClassificationConfig{}})
+			Expect(versionsOf(lc.FilterByStabilization(images))).To(Equal(want))
+		})
+
+		It("passes everything through when the period is zero", func() {
+			lc, logs := newLifecycle(withPeriod(0))
+			Expect(versionsOf(lc.FilterByStabilization(images))).To(Equal(want))
+			Expect(logs()).To(BeEmpty())
+		})
+	})
+
+	Describe("with a period set", func() {
+		It("withholds versions younger than the period and keeps older ones", func() {
+			lc, logs := newLifecycle(withPeriod(week))
+			out := lc.FilterByStabilization([]ossync.SourceImage{
+				{Version: "1.0.0", PublishedAt: publishedAgo(30 * 24 * time.Hour)},
+				{Version: "2.0.0", PublishedAt: publishedAgo(week + time.Second)},
+				{Version: "3.0.0", PublishedAt: publishedAgo(week - time.Second)},
+				{Version: "4.0.0", PublishedAt: publishedAgo(time.Hour)},
+			})
+			Expect(versionsOf(out)).To(Equal([]string{"1.0.0", "2.0.0"}))
+			Expect(logs()).To(ContainSubstring("withheld"))
+		})
+
+		It("keeps a version published exactly one period ago", func() {
+			lc, _ := newLifecycle(withPeriod(week))
+			out := lc.FilterByStabilization([]ossync.SourceImage{{Version: "1.0.0", PublishedAt: publishedAgo(week)}})
+			Expect(versionsOf(out)).To(Equal([]string{"1.0.0"}))
+		})
+
+		It("withholds a version published in the future", func() {
+			lc, _ := newLifecycle(withPeriod(week))
+			out := lc.FilterByStabilization([]ossync.SourceImage{{Version: "1.0.0", PublishedAt: publishedAgo(-time.Hour)}})
+			Expect(out).To(BeEmpty())
+		})
+
+		It("withholds a version without a publish time instead of admitting it unaged", func() {
+			// Fetch guarantees a publish time; this is the defensive fallback.
+			lc, _ := newLifecycle(withPeriod(week))
+			out := lc.FilterByStabilization([]ossync.SourceImage{
+				{Version: "1.0.0"},
+				{Version: "2.0.0", PublishedAt: publishedAgo(30 * 24 * time.Hour)},
+			})
+			Expect(versionsOf(out)).To(Equal([]string{"2.0.0"}))
+		})
+
+		It("keeps a young version that a Shoot references, by tag or clean version", func() {
+			lc, _ := newLifecycle(withPeriod(week), "1.0.0", "2.0.0")
+			out := lc.FilterByStabilization([]ossync.SourceImage{
+				{Version: "1.0.0", PublishedAt: publishedAgo(time.Hour)},
+				{Version: "tag-2", CleanVersion: "2.0.0", PublishedAt: publishedAgo(time.Hour)},
+				{Version: "3.0.0", PublishedAt: publishedAgo(time.Hour)},
+			})
+			Expect(versionsOf(out)).To(Equal([]string{"1.0.0", "tag-2"}))
+		})
+
+		It("does not mutate its input", func() {
+			lc, _ := newLifecycle(withPeriod(week))
+			in := []ossync.SourceImage{
+				{Version: "1.0.0", PublishedAt: publishedAgo(time.Hour)},
+				{Version: "2.0.0", PublishedAt: publishedAgo(30 * 24 * time.Hour)},
+			}
+			_ = lc.FilterByStabilization(in)
+			Expect(versionsOf(in)).To(Equal([]string{"1.0.0", "2.0.0"}))
+		})
+
+		It("handles empty input", func() {
+			lc, logs := newLifecycle(withPeriod(week))
+			Expect(lc.FilterByStabilization(nil)).To(BeEmpty())
 			Expect(logs()).To(BeEmpty())
 		})
 	})
