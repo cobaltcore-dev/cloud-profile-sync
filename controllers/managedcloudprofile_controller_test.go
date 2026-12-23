@@ -6,8 +6,9 @@ package controllers_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"net/http/httptest"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -18,93 +19,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
-	"github.com/go-logr/logr"
 	providercfg "github.com/ironcore-dev/gardener-extension-provider-ironcore-metal/pkg/apis/metal/v1alpha1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ocirepo"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync"
 	"github.com/cobaltcore-dev/cloud-profile-sync/controllers"
 )
 
-// fakeSource used to simulate GC list failures in tests
-type fakeSource struct{}
-
-func (f *fakeSource) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
-	return nil, errors.New("simulated list error")
-}
-
-// mockOCIFactory implements controllers.OCISourceFactory for testing
-type mockOCIFactory struct {
-	createFunc func(params ocirepo.Params, parallel int64) (ossync.Source, error)
-}
-
-type fakeOCISource struct{}
-
-func (f *fakeOCISource) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
-	return []ossync.SourceImage{
-		{Version: "1.0.0", Architectures: []string{"amd64"}},
-		{Version: "1.0.1+abc", Architectures: []string{"amd64"}},
-	}, nil
-}
-
-type emptyOCISource struct{}
-
-func (f *emptyOCISource) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
-	return nil, nil
-}
-
-type fakeFactory struct{}
-
-func (f *fakeFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return &fakeOCISource{}, nil
-}
-
-type emptyFactory struct{}
-
-func (f *emptyFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return &emptyOCISource{}, nil
-}
-
-// listOCISource returns a fixed list of source images; used by GC specs that
-// need stale/flavor-bearing versions to flow through the source (and thus the
-// GC filter) rather than being declared in the base spec.
-type listOCISource struct{ images []ossync.SourceImage }
-
-func (f *listOCISource) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
-	return f.images, nil
-}
-
-type listFactory struct{ images []ossync.SourceImage }
-
-func (f *listFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return &listOCISource{images: f.images}, nil
-}
-
-func (m *mockOCIFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return m.createFunc(params, parallel)
-}
-
-type fakeRegistryClient struct{}
-
-func (f *fakeRegistryClient) GetTags(ctx context.Context, registry, repository string) (map[string]time.Time, error) {
-	now := time.Now()
-	return map[string]time.Time{
-		"0.1.0":     now.Add(-48 * time.Hour),
-		"1.0.0":     now.Add(-1 * time.Hour),
-		"1.0.1+abc": now.Add(-48 * time.Hour),
-	}, nil
-}
-
-type fakeRegistryClientWithTags struct {
-	tags map[string]time.Time
-}
-
-func (f *fakeRegistryClientWithTags) GetTags(ctx context.Context, registry, repository string) (map[string]time.Time, error) {
-	return f.tags, nil
+// publishedAgo returns a time d in the past, for the push time of a tag.
+func publishedAgo(d time.Duration) time.Time {
+	return time.Now().Add(-d)
 }
 
 // --- shared test helpers ---
@@ -573,6 +500,106 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
 	})
 
+	DescribeTable("rejects an invalid publishedAt config at admission",
+		func(ctx SpecContext, cfg *v1alpha1.PublishedAtConfig, wantMsg string) {
+			update := ociUpdateWithConfig(nil)
+			update.Source.OCI.PublishedAt = cfg
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "test-oci-invalid-published-at"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+
+			err := k8sClient.Create(ctx, &mcp)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got %v", err)
+			Expect(err).To(MatchError(ContainSubstring(wantMsg)))
+		},
+		Entry("unknown type",
+			&v1alpha1.PublishedAtConfig{Type: "Harbor"}, "type"),
+		Entry("apiHost with a scheme",
+			&v1alpha1.PublishedAtConfig{Keppel: &v1alpha1.KeppelPublishedAt{APIHost: "https://keppel.eu-de-1.cloud.sap"}}, "apiHost"),
+		Entry("apiHost with a path",
+			&v1alpha1.PublishedAtConfig{Keppel: &v1alpha1.KeppelPublishedAt{APIHost: "keppel.eu-de-1.cloud.sap/x"}}, "apiHost"),
+	)
+
+	It("defaults publishedAt.type to Keppel at admission", func(ctx SpecContext) {
+		update := ociUpdateWithConfig(nil)
+		update.Source.OCI.PublishedAt = &v1alpha1.PublishedAtConfig{}
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-published-at-default"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+		// A dry run applies admission defaulting without storing the object, so the
+		// suite's reconciler never sees it and leaves no CloudProfile behind.
+		Expect(k8sClient.Create(ctx, &mcp, client.DryRunAll)).To(Succeed())
+
+		Expect(mcp.Spec.MachineImageUpdates[0].Source.OCI.PublishedAt.Type).To(Equal(v1alpha1.PublishedAtKeppel))
+	})
+
+	DescribeTable("reads push times from the Keppel API host the spec names, by default the registry",
+		func(ctx SpecContext, repository string, publishedAt func(apiHost string) *v1alpha1.PublishedAtConfig, viaOther bool) {
+			pushImage(ctx, repository, "1.0.0", nil)
+
+			// A second Keppel API on its own address, for the specs that name it.
+			other := newTestKeppel()
+			otherServer := httptest.NewServer(other)
+			DeferCleanup(otherServer.Close)
+
+			update := ociUpdateWithConfig(nil)
+			update.Source.OCI.Repository = repository
+			update.Source.OCI.PublishedAt = publishedAt(strings.TrimPrefix(otherServer.URL, "http://"))
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "test-" + strings.ReplaceAll(repository, "/", "-")
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+			// The suite's reconciler asks the API host for the repository's push times.
+			asked, notAsked := keppelAPI, other
+			if viaOther {
+				asked, notAsked = other, keppelAPI
+			}
+			Eventually(func() bool { return asked.requested(repository) }).Should(BeTrue())
+			Expect(notAsked.requested(repository)).To(BeFalse())
+			expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+		},
+		Entry("apiHost set", "account/published-api-host",
+			func(apiHost string) *v1alpha1.PublishedAtConfig {
+				return &v1alpha1.PublishedAtConfig{Type: v1alpha1.PublishedAtKeppel, Keppel: &v1alpha1.KeppelPublishedAt{APIHost: apiHost}}
+			}, true),
+		Entry("keppel block without apiHost", "account/published-no-api-host",
+			func(string) *v1alpha1.PublishedAtConfig {
+				return &v1alpha1.PublishedAtConfig{Type: v1alpha1.PublishedAtKeppel, Keppel: &v1alpha1.KeppelPublishedAt{}}
+			}, false),
+		Entry("type only", "account/published-type-only",
+			func(string) *v1alpha1.PublishedAtConfig {
+				return &v1alpha1.PublishedAtConfig{Type: v1alpha1.PublishedAtKeppel}
+			}, false),
+		Entry("publishedAt omitted", "account/published-omitted",
+			func(string) *v1alpha1.PublishedAtConfig { return nil }, false),
+	)
+
+	It("reads every page of a Keppel listing that does not fit in one response", func(ctx SpecContext) {
+		const repository = "account/many-tags"
+		versions := []string{"1.0.0", "1.1.0", "1.2.0", "2.0.0", "2.1.0"}
+		for _, v := range versions {
+			pushImage(ctx, repository, v, nil)
+		}
+		// Keppel caps a page at 1000 manifests; make the fake do the same at 2, so
+		// these five tags span three pages.
+		keppelAPI.setMaxPage(2)
+
+		update := ociUpdateWithConfig(nil)
+		update.Source.OCI.Repository = repository
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-keppel-paging"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+		Expect(versionsByMachineImage(getCloudProfile(ctx, mcp.Name), "the-image")).To(ConsistOf(versions))
+	})
+
 	DescribeTable("rejects malformed blocklist/allowlist entries at admission",
 		func(ctx SpecContext, cfg *v1alpha1.MachineImageConfig, wantField string) {
 			var mcp v1alpha1.ManagedCloudProfile
@@ -873,6 +900,11 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		oldVersion := "0.1.0"
 		newVersion := "1.0.0"
 
+		const gcRepo = "account/gc-repo"
+		pushImage(ctx, gcRepo, oldVersion, nil)
+		pushImage(ctx, gcRepo, newVersion, nil)
+		keppelAPI.setPushed(gcRepo, oldVersion, publishedAgo(48*time.Hour))
+
 		// Both versions come from the source so they flow through the GC filter.
 		// The base declares no machine images (hand-declared base images are never
 		// GC'd, and an entry with nil Versions is rejected by the CRD).
@@ -883,15 +915,15 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				ImageName: "gc-image",
 				Source: v1alpha1.MachineImageUpdateSource{
 					OCI: &v1alpha1.OCI{
-						Registry:   "keppel-fake",
-						Repository: "account/repo",
+						Registry:   registryAddr,
+						Repository: gcRepo,
 						Insecure:   true,
 					},
 				},
 				Provider: v1alpha1.MachineImageUpdateProvider{
 					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-						Registry:   "keppel-fake",
-						Repository: "account/repo",
+						Registry:   registryAddr,
+						Repository: gcRepo,
 					},
 				},
 			},
@@ -930,13 +962,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 
 		reconciler := &controllers.Reconciler{
 			Client: k8sClient,
-			OCISourceFactory: &listFactory{images: []ossync.SourceImage{
-				{Version: oldVersion, Architectures: []string{"amd64"}},
-				{Version: newVersion, Architectures: []string{"amd64"}},
-			}},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClient{}, nil
-			},
 		}
 
 		_, err := reconciler.Reconcile(ctx, ctrl.Request{
@@ -961,6 +986,51 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			Should(ConsistOf(newVersion))
 	})
 
+	It("withholds versions younger than the stabilization period, except Shoot-referenced ones", func(ctx SpecContext) {
+		const stabRepo = "account/stab-repo"
+		for _, tag := range []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"} {
+			pushImage(ctx, stabRepo, tag, nil)
+		}
+		keppelAPI.setPushed(stabRepo, "1.0.0", publishedAgo(30*24*time.Hour))
+		keppelAPI.setPushed(stabRepo, "2.0.0", publishedAgo(time.Hour))
+		keppelAPI.setPushed(stabRepo, "3.0.0", publishedAgo(time.Hour))
+		// The registry reports no push time for 4.0.0, so the source skips it.
+		keppelAPI.setPushed(stabRepo, "4.0.0", time.Time{})
+
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "stabilization-mcp"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{{
+			ImageName: "stab-image",
+			Source: v1alpha1.MachineImageUpdateSource{
+				OCI: &v1alpha1.OCI{Registry: registryAddr, Repository: stabRepo, Insecure: true},
+			},
+			Provider: v1alpha1.MachineImageUpdateProvider{
+				IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{Registry: registryAddr, Repository: stabRepo},
+			},
+			Config: &v1alpha1.MachineImageConfig{Classification: &v1alpha1.ClassificationConfig{
+				StabilizationPeriod: &metav1.Duration{Duration: 168 * time.Hour},
+			}},
+		}}
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+		// Shoots are listed when a stabilization period is configured, so a young
+		// version that a Shoot already runs must survive the filter.
+		Expect(k8sClient.Create(ctx, referencingShoot("stab-shoot", mcp.Name, "stab-image", "3.0.0"))).To(Succeed())
+
+		reconciler := &controllers.Reconciler{
+			Client: k8sClient,
+		}
+		_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+		Expect(err).ToNot(HaveOccurred())
+
+		cp := getCloudProfile(ctx, mcp.Name)
+		Expect(versionsByMachineImage(cp, "stab-image")).To(ConsistOf("1.0.0", "3.0.0"))
+
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+	})
+
 	It("skips garbage collection when machine image updates are paused", func(ctx SpecContext) {
 		var mcp v1alpha1.ManagedCloudProfile
 		mcp.Name = "gc-paused-mcp"
@@ -983,15 +1053,15 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				ImageName: "gc-image",
 				Source: v1alpha1.MachineImageUpdateSource{
 					OCI: &v1alpha1.OCI{
-						Registry:   "keppel-fake",
-						Repository: "account/repo",
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
 						Insecure:   true,
 					},
 				},
 				Provider: v1alpha1.MachineImageUpdateProvider{
 					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-						Registry:   "keppel-fake",
-						Repository: "account/repo",
+						Registry:   registryAddr,
+						Repository: orasRepoName("repo"),
 					},
 				},
 			},
@@ -1003,11 +1073,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		reconciler := &controllers.Reconciler{
-			Client:           k8sClient,
-			OCISourceFactory: &fakeFactory{},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClient{}, nil
-			},
+			Client: k8sClient,
 		}
 
 		// The suite's background manager also reconciles this MCP, so it may create
@@ -1112,9 +1178,9 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
-		// GC is best-effort: the background manager has no fake registry, so its
-		// buildGCFilter fails, GC is skipped, and the reconcile still succeeds with
-		// all base-declared versions preserved plus the source version added.
+		// The source versions (1.0.0 and 1.0.1+abc) are an hour old, past the 1s
+		// GC window. The Shoot references 1.0.0, so it is protected; 1.0.1+abc is
+		// collected. The base-declared versions are never collected.
 		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
 
 		Eventually(func(g Gomega) []string {
@@ -1125,7 +1191,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				versions = append(versions, v.Version)
 			}
 			return versions
-		}).Should(ConsistOf("1.0.0", "2.0.0", "3.0.0", "1.0.1+abc"))
+		}).Should(ConsistOf("1.0.0", "2.0.0", "3.0.0"))
 	})
 
 	It("preserves machine image versions referenced by Shoot workers", func(ctx SpecContext) {
@@ -1170,6 +1236,9 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		}
 		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
 
+		// 1.0.1_abc is old enough to be garbage collected; 1.0.0 is not.
+		keppelAPI.setPushed(orasRepoName("repo"), "1.0.1_abc", publishedAgo(48*time.Hour))
+
 		mcp := &v1alpha1.ManagedCloudProfile{
 			Name: "test-shoot-preserve",
 			Spec: v1alpha1.ManagedCloudProfileSpec{
@@ -1190,15 +1259,15 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 						ImageName: "shoot-preserve-image",
 						Source: v1alpha1.MachineImageUpdateSource{
 							OCI: &v1alpha1.OCI{
-								Registry:   "keppel-fake",
-								Repository: "account/repo",
+								Registry:   registryAddr,
+								Repository: orasRepoName("repo"),
 								Insecure:   true,
 							},
 						},
 						Provider: v1alpha1.MachineImageUpdateProvider{
 							IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-								Registry:   "keppel-fake",
-								Repository: "account/repo",
+								Registry:   registryAddr,
+								Repository: orasRepoName("repo"),
 							},
 						},
 					},
@@ -1208,11 +1277,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
 
 		reconciler := &controllers.Reconciler{
-			Client:           k8sClient,
-			OCISourceFactory: &fakeFactory{},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClient{}, nil
-			},
+			Client: k8sClient,
 		}
 
 		req := ctrl.Request{
@@ -1274,13 +1339,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 	})
 
 	It("reports failure when GC version listing errors occur", func(ctx SpecContext) {
-		old := reconciler.OCISourceFactory
-		defer func() { reconciler.OCISourceFactory = old }()
-		reconciler.OCISourceFactory = &mockOCIFactory{
-			createFunc: func(params ocirepo.Params, p int64) (ossync.Source, error) {
-				return &fakeSource{}, nil
-			},
-		}
+		// The repository exists, but the Keppel API fails for it.
+		const failingRepo = "account/failing-repo"
+		pushImage(ctx, failingRepo, "1.0.0", nil)
+		keppelAPI.fail(failingRepo)
 
 		var mcp v1alpha1.ManagedCloudProfile
 		mcp.Name = "test-gc-list-error"
@@ -1291,14 +1353,14 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				Source: v1alpha1.MachineImageUpdateSource{
 					OCI: &v1alpha1.OCI{
 						Registry:   registryAddr,
-						Repository: "repo",
+						Repository: failingRepo,
 						Insecure:   true,
 					},
 				},
 				Provider: v1alpha1.MachineImageUpdateProvider{
 					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
 						Registry:   registryAddr,
-						Repository: "repo",
+						Repository: failingRepo,
 					},
 				},
 			},
@@ -1312,7 +1374,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
 		expectAppliedCondition(&mcp, metav1.ConditionFalse,
 			HaveField("Reason", "ApplyFailed"),
-			HaveField("Message", ContainSubstring("Failed to apply CloudProfile: fetching machine images failed: failed to retrieve image versions from OCI registry: simulated list error")),
+			HaveField("Message", And(
+				ContainSubstring("Failed to apply CloudProfile: fetching machine images failed: failed to retrieve image versions from OCI registry: failed to fetch push times from"),
+				ContainSubstring("keppel request failed with status 500"),
+			)),
 		)
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
@@ -1496,6 +1561,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
+		// The source lists only an unrelated tag, not rawTag the Shoot depends on.
+		const capRepo = "account/cap-repo"
+		pushImage(ctx, capRepo, "9.9.9", nil)
+
 		raw, err := json.Marshal(cfg)
 		Expect(err).To(Succeed())
 
@@ -1545,15 +1614,15 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 						ImageName: "cap-image",
 						Source: v1alpha1.MachineImageUpdateSource{
 							OCI: &v1alpha1.OCI{
-								Registry:   "keppel-fake",
-								Repository: "account/cap-repo",
+								Registry:   registryAddr,
+								Repository: capRepo,
 								Insecure:   true,
 							},
 						},
 						Provider: v1alpha1.MachineImageUpdateProvider{
 							IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-								Registry:   "keppel-fake",
-								Repository: "account/cap-repo",
+								Registry:   registryAddr,
+								Repository: capRepo,
 							},
 						},
 					},
@@ -1563,13 +1632,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
 
 		r := &controllers.Reconciler{
-			Client:           k8sClient,
-			OCISourceFactory: &emptyFactory{},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClientWithTags{tags: map[string]time.Time{
-					rawTag: time.Now().Add(-48 * time.Hour),
-				}}, nil
-			},
+			Client: k8sClient,
 		}
 		req := ctrl.Request{Name: mcp.Name}
 		_, err = r.Reconcile(ctx, req)
@@ -1609,13 +1672,20 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		oldTag := "2254.0.0-baremetal-sci-usi-amd64"
 		newTag := "2254.0.0-baremetal-sci-pxe-amd64"
 		cleanVersion := "2254.0.0"
-		oldCaps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "feature": {"sci", "_usi"}}
-		newCaps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "feature": {"sci", "_pxe"}}
+		// Capabilities come from each image's feature_set through featureToCapabilityMap.
+		featureMap := map[string]string{"_usi": "usi", "_pxe": "pxe"}
+		newCaps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "usi": {"false"}, "pxe": {"true"}}
+
+		const repoName = "account/gc-flavor-repo"
+		pushImage(ctx, repoName, oldTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi"})
+		pushImage(ctx, repoName, newTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_pxe"})
+		keppelAPI.setPushed(repoName, oldTag, publishedAgo(48*time.Hour))
 
 		base := baseCloudProfileSpec()
 		base.MachineCapabilities = []gardenerv1beta1.CapabilityDefinition{
 			{Name: "architecture", Values: []string{"amd64"}},
-			{Name: "feature", Values: []string{"sci", "_usi", "_pxe"}},
+			{Name: "usi", Values: []string{"true", "false"}},
+			{Name: "pxe", Values: []string{"true", "false"}},
 		}
 
 		mcp := &v1alpha1.ManagedCloudProfile{
@@ -1629,7 +1699,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				MachineImageUpdates: []v1alpha1.MachineImageUpdate{{
 					ImageName: "gc-flavor-image",
 					Source: v1alpha1.MachineImageUpdateSource{
-						OCI: &v1alpha1.OCI{Registry: "keppel-fake", Repository: "account/gc-flavor-repo", Insecure: true},
+						OCI: &v1alpha1.OCI{Registry: registryAddr, Repository: repoName, Insecure: true, FeatureToCapabilityMap: featureMap},
 					},
 					Provider: v1alpha1.MachineImageUpdateProvider{
 						IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
@@ -1644,16 +1714,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		r := &controllers.Reconciler{
 			Client:             k8sClient,
 			EnableCapabilities: true,
-			OCISourceFactory: &listFactory{images: []ossync.SourceImage{
-				{Version: oldTag, CleanVersion: cleanVersion, Architectures: []string{"amd64"}, Capabilities: oldCaps},
-				{Version: newTag, CleanVersion: cleanVersion, Architectures: []string{"amd64"}, Capabilities: newCaps},
-			}},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClientWithTags{tags: map[string]time.Time{
-					oldTag: time.Now().Add(-48 * time.Hour),
-					newTag: time.Now().Add(-1 * time.Minute),
-				}}, nil
-			},
 		}
 		_, err := r.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
 		Expect(err).ToNot(HaveOccurred())
@@ -1684,13 +1744,19 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		oldTag := "2254.0.0-baremetal-sci-usi-amd64"
 		newTag := "2254.0.0-baremetal-sci-usi-arm64"
 		cleanVersion := "2254.0.0"
-		oldCaps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "feature": {"sci", "_usi"}}
-		newCaps := gardenerv1beta1.Capabilities{"architecture": {"arm64"}, "feature": {"sci", "_usi"}}
+		// Capabilities come from each image's feature_set through featureToCapabilityMap.
+		featureMap := map[string]string{"_usi": "usi"}
+		newCaps := gardenerv1beta1.Capabilities{"architecture": {"arm64"}, "usi": {"true"}}
+
+		const repoName = "account/multi-flavor-repo"
+		pushImage(ctx, repoName, oldTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi"})
+		pushImage(ctx, repoName, newTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi", ossync.ArchitectureCapability: "arm64"})
+		keppelAPI.setPushed(repoName, oldTag, publishedAgo(48*time.Hour))
 
 		base := baseCloudProfileSpec()
 		base.MachineCapabilities = []gardenerv1beta1.CapabilityDefinition{
 			{Name: "architecture", Values: []string{"amd64", "arm64"}},
-			{Name: "feature", Values: []string{"sci", "_usi"}},
+			{Name: "usi", Values: []string{"true", "false"}},
 		}
 
 		mcp := &v1alpha1.ManagedCloudProfile{
@@ -1706,9 +1772,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 						ImageName: "multi-flavor-image",
 						Source: v1alpha1.MachineImageUpdateSource{
 							OCI: &v1alpha1.OCI{
-								Registry:   "keppel-fake",
-								Repository: "account/multi-flavor-repo",
-								Insecure:   true,
+								Registry:               registryAddr,
+								Repository:             repoName,
+								Insecure:               true,
+								FeatureToCapabilityMap: featureMap,
 							},
 						},
 						Provider: v1alpha1.MachineImageUpdateProvider{
@@ -1726,16 +1793,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		r := &controllers.Reconciler{
 			Client:             k8sClient,
 			EnableCapabilities: true,
-			OCISourceFactory: &listFactory{images: []ossync.SourceImage{
-				{Version: oldTag, CleanVersion: cleanVersion, Architectures: []string{"amd64"}, Capabilities: oldCaps},
-				{Version: newTag, CleanVersion: cleanVersion, Architectures: []string{"arm64"}, Capabilities: newCaps},
-			}},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClientWithTags{tags: map[string]time.Time{
-					oldTag: time.Now().Add(-48 * time.Hour),
-					newTag: time.Now().Add(-1 * time.Minute),
-				}}, nil
-			},
 		}
 		_, err := r.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
 		Expect(err).ToNot(HaveOccurred())
@@ -1791,12 +1848,19 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		staleClean := "2254.0.0"
 		freshTag := "2300.0.0-baremetal-sci-usi-amd64"
 		freshClean := "2300.0.0"
-		caps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "feature": {"sci", "_usi"}}
+		// Capabilities come from each image's feature_set through featureToCapabilityMap.
+		featureMap := map[string]string{"_usi": "usi"}
+
+		const repoName = "account/cascade-repo"
+		for _, tag := range []struct{ name, clean string }{{staleTag, staleClean}, {freshTag, freshClean}} {
+			pushImage(ctx, repoName, tag.name, map[string]string{"version": tag.clean, ossync.FeatureSetAnnotation: "_usi"})
+		}
+		keppelAPI.setPushed(repoName, staleTag, publishedAgo(48*time.Hour))
 
 		base := baseCloudProfileSpec()
 		base.MachineCapabilities = []gardenerv1beta1.CapabilityDefinition{
 			{Name: "architecture", Values: []string{"amd64"}},
-			{Name: "feature", Values: []string{"sci", "_usi"}},
+			{Name: "usi", Values: []string{"true", "false"}},
 		}
 
 		mcp := &v1alpha1.ManagedCloudProfile{
@@ -1812,9 +1876,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 						ImageName: "cascade-image",
 						Source: v1alpha1.MachineImageUpdateSource{
 							OCI: &v1alpha1.OCI{
-								Registry:   "keppel-fake",
-								Repository: "account/cascade-repo",
-								Insecure:   true,
+								Registry:               registryAddr,
+								Repository:             repoName,
+								Insecure:               true,
+								FeatureToCapabilityMap: featureMap,
 							},
 						},
 						Provider: v1alpha1.MachineImageUpdateProvider{
@@ -1832,16 +1897,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		r := &controllers.Reconciler{
 			Client:             k8sClient,
 			EnableCapabilities: true,
-			OCISourceFactory: &listFactory{images: []ossync.SourceImage{
-				{Version: staleTag, CleanVersion: staleClean, Architectures: []string{"amd64"}, Capabilities: caps},
-				{Version: freshTag, CleanVersion: freshClean, Architectures: []string{"amd64"}, Capabilities: caps},
-			}},
-			RegistryProviderFunc: func(registry string) (controllers.RegistryClient, error) {
-				return &fakeRegistryClientWithTags{tags: map[string]time.Time{
-					staleTag: time.Now().Add(-48 * time.Hour),
-					freshTag: time.Now().Add(-1 * time.Minute),
-				}}, nil
-			},
 		}
 		_, err := r.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
 		Expect(err).ToNot(HaveOccurred())

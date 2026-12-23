@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	"github.com/go-logr/logr"
@@ -65,7 +66,18 @@ type Result[T any] struct {
 	err   error
 }
 
+// PushTimeFetcher returns the time each tag of one repository was pushed to its
+// registry, keyed by the raw registry tag. Tags it has no time for are left out.
+// An implementation is bound to the repository (and registry or API host) it reads.
+type PushTimeFetcher interface {
+	PushTimes(ctx context.Context) (map[string]time.Time, error)
+}
+
+// maxLoggedTags bounds how many tag names a single log line lists.
+const maxLoggedTags = 10
+
 type OCI struct {
+	pushTimesFetcher       PushTimeFetcher
 	log                    logr.Logger
 	repo                   *remote.Repository
 	sema                   *semaphore.Weighted
@@ -73,18 +85,26 @@ type OCI struct {
 	imageFilter            *v1alpha1.ImageFilter
 }
 
-func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (*OCI, error) {
+// NewOCI creates a source whose images are dated by pushTimesFetcher: the
+// publish time of every image is the push time it reports for the image's tag.
+func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter, pushTimesFetcher PushTimeFetcher) (*OCI, error) {
+	if pushTimesFetcher == nil {
+		return nil, errors.New("a push time fetcher is required: every image needs a publish time")
+	}
 	repo, err := ocirepo.New(params)
 	if err != nil {
 		return nil, err
 	}
-	return &OCI{
+	o := &OCI{
 		log:                    log,
 		repo:                   repo,
 		sema:                   semaphore.NewWeighted(parallel),
 		featureToCapabilityMap: featureToCapabilityMap,
 		imageFilter:            imageFilter,
-	}, nil
+		pushTimesFetcher:       pushTimesFetcher,
+	}
+
+	return o, nil
 }
 
 func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
@@ -98,9 +118,34 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 	}
 	o.log.V(1).Info("listed OCI tags, fetching manifests", "registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository, "tags", len(tags))
 
+	pushTimes, err := o.pushTimesFetcher.PushTimes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch push times from %s/%s: %w", o.repo.Reference.Registry, o.repo.Reference.Repository, err)
+	}
+
+	// Tags the registry reports no push time for are skipped below. That hides
+	// versions from the CloudProfile, so it is always logged, not only at debug level.
+	var undated []string
+	for _, tag := range tags {
+		if pushTimes[tag].IsZero() {
+			undated = append(undated, tag)
+		}
+	}
+	if len(undated) > 0 {
+		o.log.Info("skipping tags without a push time", "registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository,
+			"count", len(undated), "tags", undated[:min(len(undated), maxLoggedTags)])
+	}
+
 	out := make(chan Result[collectedImage])
 	for _, tag := range tags {
 		go func() {
+			// Every returned image has a PublishedAt: a tag the registry reports no
+			// push time for is skipped here and picked up on a later reconcile.
+			published := pushTimes[tag]
+			if published.IsZero() {
+				out <- Result[collectedImage]{err: fmt.Errorf("tag %s: registry reported no push time", tag)}
+				return
+			}
 			if err := o.sema.Acquire(ctx, 1); err != nil {
 				out <- Result[collectedImage]{err: err}
 				return
@@ -145,11 +190,12 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 			out <- Result[collectedImage]{
 				value: collectedImage{
 					image: ossync.SourceImage{
-						Version:              strings.ReplaceAll(tag, "_", "+"), // Follow the helm convention
+						Version:              ossync.NormalizeTag(tag), // Follow the helm convention
 						CleanVersion:         cleanVersion,
 						Architectures:        []string{arch},
 						Capabilities:         capabilities,
 						SupportInPlaceUpdate: supportsInPlaceUpdate(manifest.Annotations),
+						PublishedAt:          published,
 					},
 					featureSetRaw: rawAnnotation,
 				},
@@ -182,7 +228,10 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 	images := applyImageFilter(o.log, items, o.imageFilter)
 	o.log.V(1).Info("collected OCI images", "fetched", len(items), "skipped", len(skipped), "afterFilter", len(images))
 	if len(errs) == 0 && len(images) == 0 && len(skipped) == len(tags) {
-		return nil, fmt.Errorf("all %d tags were skipped; possible registry issue", len(tags))
+		if len(skipped) == 0 { // the registry listed no tags at all
+			return nil, fmt.Errorf("all %d tags were skipped; possible registry issue", len(tags))
+		}
+		return nil, fmt.Errorf("all %d tags were skipped; possible registry issue (first error: %w)", len(tags), skipped[0])
 	}
 	return images, errors.Join(errs...)
 }

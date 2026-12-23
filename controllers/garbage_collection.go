@@ -3,48 +3,27 @@
 package controllers
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/gc"
 )
-
-type KeppelClient struct{}
-
-func (k *KeppelClient) GetTags(ctx context.Context, registry, repository string) (map[string]time.Time, error) {
-	return gc.FetchKeppelTags(ctx, registry, repository)
-}
-
-func (r *Reconciler) getRegistryProvider(registry string) (RegistryClient, error) {
-	if registry == "" {
-		return nil, errors.New("registry cannot be empty")
-	}
-	if strings.Contains(strings.ToLower(registry), "keppel") {
-		return &KeppelClient{}, nil
-	}
-	return nil, errors.New("no registry provider found for registry")
-}
 
 // Filter holds the parameters for garbage-collection filtering. It is a pure,
 // I/O-free value: given a slice of SourceImages it returns the subset that
 // should remain, without mutating the input or performing any network calls.
+// The age of an image is its SourceImage.PublishedAt, which the source fills in
+// from the same registry lookup that the stabilization period uses.
 type Filter struct {
-	// Tags maps SourceImage.Version to the time the tag was pushed to the
-	// registry. Keys must be in SourceImage.Version space (normalized).
-	Tags map[string]time.Time
 	// Protected is the set of versions (full tags) and clean versions that are
 	// in use (e.g. referenced by a Shoot) and must never be collected. Keys must
 	// be in SourceImage.Version / CleanVersion space (normalized).
 	Protected map[string]struct{}
-	// Cutoff is the age boundary: images pushed before Cutoff are candidates for
-	// collection.
+	// Cutoff is the age boundary: images published before Cutoff are candidates
+	// for collection.
 	Cutoff time.Time
 }
 
@@ -60,8 +39,8 @@ func (f *Filter) Filter(images []ossync.SourceImage) []ossync.SourceImage {
 	return kept
 }
 
-func (f *Filter) keep(img ossync.SourceImage) bool {
-	// Referenced versions are always kept, by full tag or by clean version.
+// protected reports whether the image's full tag or clean version is in use.
+func (f *Filter) protected(img ossync.SourceImage) bool {
 	if _, ok := f.Protected[img.Version]; ok {
 		return true
 	}
@@ -70,16 +49,24 @@ func (f *Filter) keep(img ossync.SourceImage) bool {
 			return true
 		}
 	}
-	// Unknown push time → keep (cannot judge age).
-	pushedAt, ok := f.Tags[img.Version]
-	if !ok {
+	return false
+}
+
+func (f *Filter) keep(img ossync.SourceImage) bool {
+	// Referenced versions are always kept, by full tag or by clean version.
+	if f.protected(img) {
+		return true
+	}
+	// Fetch guarantees a publish time; if one is missing anyway, never collect
+	// what cannot be judged.
+	if img.PublishedAt.IsZero() {
 		return true
 	}
 	// Keep unless strictly older than the cutoff.
-	return !pushedAt.Before(f.Cutoff)
+	return !img.PublishedAt.Before(f.Cutoff)
 }
 
-func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedCloudProfile, shoots *gardenerv1beta1.ShootList, update v1alpha1.MachineImageUpdate) (ossync.VersionFilter, error) {
+func (r *Reconciler) buildGCFilter(mcp *v1alpha1.ManagedCloudProfile, shoots *gardenerv1beta1.ShootList, update v1alpha1.MachineImageUpdate) (ossync.VersionFilter, error) {
 	if mcp.Spec.GarbageCollection == nil || !mcp.Spec.GarbageCollection.Enabled {
 		return nil, nil
 	}
@@ -96,25 +83,8 @@ func (r *Reconciler) buildGCFilter(ctx context.Context, mcp *v1alpha1.ManagedClo
 		return nil, fmt.Errorf("invalid garbage collection maxAge: %s", mcp.Spec.GarbageCollection.MaxAge.String())
 	}
 
-	registryClient, err := r.RegistryProviderFunc(update.Source.OCI.Registry)
-	if err != nil {
-		return nil, fmt.Errorf("no registry provider found for registry %q: %w", update.Source.OCI.Registry, err)
-	}
-	rawTags, err := registryClient.GetTags(ctx, update.Source.OCI.Registry, update.Source.OCI.Repository)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch tags: %w", err)
-	}
-	// Normalize registry tags into SourceImage.Version space.
-	tags := make(map[string]time.Time, len(rawTags))
-	for tag, pushedAt := range rawTags {
-		tags[gc.NormalizeTag(tag)] = pushedAt
-	}
-
-	protected := referencedVersions(shoots, mcp.Name, update.ImageName)
-
 	return &Filter{
-		Tags:      tags,
-		Protected: protected,
+		Protected: referencedVersions(shoots, mcp.Name, update.ImageName),
 		Cutoff:    time.Now().Add(-mcp.Spec.GarbageCollection.MaxAge.Duration),
 	}, nil
 }
@@ -135,7 +105,7 @@ func referencedVersions(shoots *gardenerv1beta1.ShootList, cloudProfileName, ima
 				continue
 			}
 			if worker.Machine.Image.Version != nil {
-				referenced[gc.NormalizeTag(*worker.Machine.Image.Version)] = struct{}{}
+				referenced[ossync.NormalizeTag(*worker.Machine.Image.Version)] = struct{}{}
 			}
 		}
 	}

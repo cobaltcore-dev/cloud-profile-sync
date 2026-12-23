@@ -30,8 +30,9 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 	base := &mcp.Spec.CloudProfile
 
 	// Shoots are needed to compute protected / referenced versions: for garbage
-	// collection, and for deprecating excluded-but-referenced versions via the
-	// per-image blocklist/allowlist config.
+	// collection, for deprecating excluded-but-referenced versions via the
+	// per-image blocklist/allowlist config, and for exempting referenced versions
+	// from the stabilization period.
 	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
 	needShootsForConfig := !mcp.Spec.MachineImagesPaused && needShootsToAnyImageUpdate(mcp.Spec.MachineImageUpdates)
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
@@ -200,10 +201,10 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	gcFilter, err := r.buildGCFilter(ctx, mcp, shoots, update)
+	gcFilter, err := r.buildGCFilter(mcp, shoots, update)
 	if err != nil {
-		// Garbage collection is best-effort: a transient registry failure must
-		// not block the rest of the reconcile. Fall back to no GC filtering.
+		// Garbage collection is best-effort: an invalid GC config must not block
+		// the rest of the reconcile. Fall back to no GC filtering.
 		log.Error(err, "skipping garbage collection for machine image", "image", update.ImageName)
 		gcFilter = nil
 	}
@@ -232,6 +233,7 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		return nil, nil, nil, fmt.Errorf("fetching machine images failed: %w", err)
 	}
 
+	sourceImages = lifecycle.FilterByStabilization(sourceImages)
 	sourceImages = lifecycle.FilterByBlocklist(sourceImages)
 	forced := forcedExpirationKeys(update.ImageName, sourceImages)
 
@@ -269,7 +271,13 @@ func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[str
 func needShootsToAnyImageUpdate(updates []v1alpha1.MachineImageUpdate) bool {
 	for _, update := range updates {
 		c := update.Config
-		if c != nil && (len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0) {
+		if c == nil {
+			continue
+		}
+		if len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0 {
+			return true
+		}
+		if c.Classification != nil && c.Classification.StabilizationPeriod != nil {
 			return true
 		}
 	}

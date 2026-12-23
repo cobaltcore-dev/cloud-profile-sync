@@ -3,6 +3,7 @@
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,14 +24,8 @@ import (
 	osprovider "github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/provider/openstack"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/source/glance"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/source/oci"
+	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/source/oci/pushtimes/keppel"
 )
-
-// DefaultOCISourceFactory is the default implementation of OCISourceFactory.
-type DefaultOCISourceFactory struct{}
-
-func (f *DefaultOCISourceFactory) Create(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return oci.NewOCI(params, parallel, log, featureToCapabilityMap, imageFilter)
-}
 
 // selectSource constructs the machine image Source configured on the update.
 func (r *Reconciler) selectSource(ctx context.Context, log logr.Logger, src v1alpha1.MachineImageUpdateSource) (ossync.Source, error) {
@@ -49,17 +44,46 @@ func (r *Reconciler) newOCISource(ctx context.Context, log logr.Logger, src *v1a
 	if err != nil {
 		return nil, err
 	}
-	source, err := r.OCISourceFactory.Create(ocirepo.Params{
+	pushTimeFetcher, err := pushTimesFor(src)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize push time fetcher: %w", err)
+	}
+
+	params := ocirepo.Params{
 		Registry:   src.Registry,
 		Repository: src.Repository,
 		Username:   src.Username,
 		Password:   string(password),
 		Insecure:   src.Insecure,
-	}, 1, log, src.FeatureToCapabilityMap, src.ImageFilter)
+	}
+	source, err := oci.NewOCI(params, 1, log, src.FeatureToCapabilityMap, src.ImageFilter, pushTimeFetcher)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize OCI source: %w", err)
 	}
 	return source, nil
+}
+
+// pushTimesFor returns the implementation that supplies the publish time of the
+// images of an OCI source. Without a publishedAt config that is Keppel, with the
+// registry of the source as API host. Every OCI machine image source is dated:
+// Keppel is the only implementation for now.
+func pushTimesFor(src *v1alpha1.OCI) (oci.PushTimeFetcher, error) {
+	apiHost := src.Registry
+
+	if src.PublishedAt != nil {
+		switch src.PublishedAt.Type {
+		case "", v1alpha1.PublishedAtKeppel:
+			if src.PublishedAt.Keppel != nil {
+				apiHost = cmp.Or(src.PublishedAt.Keppel.APIHost, apiHost)
+			}
+
+			return keppel.NewPushTimes(apiHost, src.Repository, src.Insecure), nil
+		default:
+			return nil, fmt.Errorf("unsupported publishedAt type %q", src.PublishedAt.Type)
+		}
+	}
+
+	return keppel.NewPushTimes(apiHost, src.Repository, src.Insecure), nil
 }
 
 func (r *Reconciler) newGlanceSource(ctx context.Context, log logr.Logger, g *v1alpha1.GlanceSource) (ossync.Source, error) {
