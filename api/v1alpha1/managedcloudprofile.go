@@ -158,7 +158,23 @@ type MachineImageConfig struct {
 	// +kubebuilder:validation:items:Pattern=`^(\*|0|[1-9][0-9]*)(\.(\*|0|[1-9][0-9]*)){0,2}$`
 	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 
-	// Classification is added in #1594.
+	// Classification tunes how source versions are staged and classified.
+	// +optional
+	Classification *ClassificationConfig `json:"classification,omitempty"`
+}
+
+// ClassificationConfig controls the staging and lifecycle classification of
+// source versions for a single machine image.
+type ClassificationConfig struct {
+	// StabilizationPeriod is the minimum time a version must have existed in the
+	// source registry before it enters the CloudProfile. Age is measured from the
+	// version's publish time (registry push timestamp). Versions that are younger
+	// are withheld; versions already referenced by a Shoot are never withheld.
+	// A version without a known publish time is withheld while this is set.
+	// Unset or zero disables the delay.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
+	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
 }
 
 // ImageFilter defines admission criteria for source images.
@@ -257,7 +273,8 @@ type OCI struct {
 	// Password for authentication
 	// +optional
 	Password SecretReference `json:"password,omitempty"`
-	// Insecure disables TLS
+	// Insecure disables TLS: the registry, and for machine image sources the
+	// Keppel API that supplies the publish times, are spoken to over plain HTTP.
 	// +optional
 	Insecure bool `json:"insecure,omitempty"`
 	// ImageFilter defines criteria for filtering source images before they are
@@ -271,6 +288,45 @@ type OCI struct {
 	// absence produces CapabilityName: [false].
 	// +optional
 	FeatureToCapabilityMap map[string]string `json:"featureToCapabilityMap,omitempty"`
+	// PublishedAt configures where the publish time of each image comes from.
+	// Only applies when this OCI source is used for machine image updates (not for
+	// Kubernetes version sources). When omitted, Keppel is used with the API host
+	// being the registry.
+	// +optional
+	PublishedAt *PublishedAtConfig `json:"publishedAt,omitempty"`
+}
+
+// PublishedAtType names an implementation that supplies the publish time of OCI images.
+// +kubebuilder:validation:Enum=Keppel
+type PublishedAtType string
+
+// PublishedAtKeppel reads push times from the Keppel API.
+const PublishedAtKeppel PublishedAtType = "Keppel"
+
+// PublishedAtConfig selects the implementation that supplies the publish time
+// of OCI machine images. The publish time drives the stabilization period and
+// garbage collection, so every image needs one.
+type PublishedAtConfig struct {
+	// Type selects the implementation. Keppel is the only one for now.
+	// +kubebuilder:default=Keppel
+	// +optional
+	Type PublishedAtType `json:"type,omitempty"`
+	// Keppel configures the Keppel implementation. It is optional: Keppel
+	// without it uses the registry of the source as API host.
+	// +optional
+	Keppel *KeppelPublishedAt `json:"keppel,omitempty"`
+}
+
+// KeppelPublishedAt configures reading push times from the Keppel API.
+type KeppelPublishedAt struct {
+	// APIHost is the hostname[:port] serving the Keppel API. It defaults to the
+	// registry of the source. The anycast host (keppel.global.cloud.sap) does not
+	// serve the Keppel API, so set this to a regional host when the registry is
+	// the anycast one. Replica regions report their own, later push times, so use
+	// the region that holds the full copy.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`
+	// +optional
+	APIHost string `json:"apiHost,omitempty"`
 }
 
 type MachineImageUpdateProvider struct {
