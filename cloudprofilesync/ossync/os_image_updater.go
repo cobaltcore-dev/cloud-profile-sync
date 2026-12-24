@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/blang/semver/v4"
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
@@ -37,6 +39,10 @@ type SourceImage struct {
 	// OpenStack Glance image UUID) for this version. It is nil for sources whose
 	// images are not region-specific (e.g. OCI).
 	Regions []RegionImage
+	// PublishedAt is when the version was published to the source (registry push
+	// time for OCI, image creation time for Glance). It is required: every Source
+	// sets it on every image it returns, so everything downstream can rely on it.
+	PublishedAt time.Time
 	// Classification is the lifecycle state of the image version. Nil means unset (supported).
 	Classification *gardenerv1beta1.VersionClassification
 	// ExpirationDate is the date after which the version should no longer be used.
@@ -46,6 +52,13 @@ type SourceImage struct {
 	// CloudProfile is normally preserved, but for a ForceExpire image the earlier
 	// of the two wins, so the version expires no later than ExpirationDate.
 	ForceExpire bool
+}
+
+// NormalizeTag converts a registry tag into SourceImage.Version space (helm
+// convention: "_" -> "+"), so registry tags and Shoot-referenced or configured
+// versions are compared in the same form.
+func NormalizeTag(tag string) string {
+	return strings.ReplaceAll(tag, "_", "+")
 }
 
 // EarliestTime returns the earlier of two optional timestamps. A nil value means
@@ -80,6 +93,9 @@ func (s SourceImage) effectiveVersion() string {
 }
 
 type Source interface {
+	// GetVersions returns the versions available in the source. Every returned
+	// image has PublishedAt set: a source skips images it cannot date, and fails
+	// if it cannot date any of them.
 	GetVersions(ctx context.Context) ([]SourceImage, error)
 }
 
@@ -92,6 +108,19 @@ type Provider interface {
 // no I/O and is applied inside Fetch after the versions are validated and sorted.
 type VersionFilter interface {
 	Filter(images []SourceImage) []SourceImage
+}
+
+// LogFilterStep reports how many versions one step of the machine image
+// pipeline let through, so the reduction can be followed step by step in the
+// logs. Every source and pipeline step logs through it, so all of them share
+// the keys step, before, after and removed; the caller adds step-specific
+// details, and the image name when its logger does not already carry it. It
+// logs at Info level, for every step that is configured, even if it removed
+// nothing.
+func LogFilterStep(log logr.Logger, step string, before, after int, keysAndValues ...any) {
+	log.Info("applied filter step", append([]any{
+		"step", step, "before", before, "after", after, "removed", before - after,
+	}, keysAndValues...)...)
 }
 
 func validateImageVersions(log logr.Logger, versions []SourceImage) []SourceImage {
@@ -171,7 +200,10 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve image versions from OCI registry: %w", err)
 	}
+	iu.Log.Info("fetched versions from source", "image", iu.ImageName, "count", len(sourceImages))
+	fetched := len(sourceImages)
 	sourceImages = validateImageVersions(iu.Log, sourceImages)
+	LogFilterStep(iu.Log, "validation", fetched, len(sourceImages), "image", iu.ImageName)
 	if iu.MinVersionForUpdate == nil && slices.ContainsFunc(sourceImages, func(si SourceImage) bool {
 		return si.SupportInPlaceUpdate
 	}) {
@@ -188,7 +220,9 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 		return cmp.Compare(a.Version, b.Version)
 	})
 	if iu.Filter != nil {
+		before := len(sourceImages)
 		sourceImages = iu.Filter.Filter(sourceImages)
+		LogFilterStep(iu.Log, "garbage-collection", before, len(sourceImages), "image", iu.ImageName)
 	}
 	return sourceImages, nil
 }

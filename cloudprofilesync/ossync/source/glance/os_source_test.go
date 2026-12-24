@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
 
@@ -326,8 +328,30 @@ func TestGetVersionsVersionOffsetOutOfBounds(t *testing.T) {
 	}
 }
 
-// newTestGlance builds a Glance source with auth/list stubbed so no real OpenStack is contacted.
+// testCreatedAt is the creation time newTestGlance gives fixture images that
+// have none: the source skips images without one, which most specs do not care about.
+var testCreatedAt = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// newTestGlance is newRawTestGlance with a default CreatedAt on every image lacking one.
 func newTestGlance(t *testing.T, params GlanceParams, imgsByRegion map[string][]images.Image) *Glance {
+	t.Helper()
+	stamped := make(map[string][]images.Image, len(imgsByRegion))
+	for region, imgs := range imgsByRegion {
+		out := make([]images.Image, len(imgs))
+		for i, img := range imgs {
+			if img.CreatedAt.IsZero() {
+				img.CreatedAt = testCreatedAt
+			}
+			out[i] = img
+		}
+		stamped[region] = out
+	}
+	return newRawTestGlance(t, params, stamped)
+}
+
+// newRawTestGlance builds a Glance source with auth/list stubbed so no real OpenStack
+// is contacted. Images are served exactly as given.
+func newRawTestGlance(t *testing.T, params GlanceParams, imgsByRegion map[string][]images.Image) *Glance {
 	t.Helper()
 	if params.AuthURLFormat == "" {
 		params.AuthURLFormat = "https://keystone.%s.example.com/v3"
@@ -463,6 +487,38 @@ func TestGetVersionsRequireAllRegions(t *testing.T) {
 	}
 }
 
+// Each Glance filter step reports how many versions it removed.
+func TestGetVersionsLogsFilterSteps(t *testing.T) {
+	imgsByRegion := map[string][]images.Image{
+		"region1": {
+			{ID: "a1", Name: imageName("1.0.0")},
+			{ID: "a2", Name: imageName("2.0.0")},
+			{ID: "a3", Name: imageName("3.0.0")},
+		},
+		"region2": {
+			{ID: "b2", Name: imageName("2.0.0")},
+			{ID: "b3", Name: imageName("3.0.0")},
+		},
+	}
+	g := newTestGlance(t, GlanceParams{Regions: []string{"region1", "region2"}, RequireAllRegions: true, KeepLatest: 1}, imgsByRegion)
+	var logged []string
+	g.log = funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{})
+
+	if _, err := g.GetVersions(context.Background()); err != nil {
+		t.Fatalf("GetVersions: %v", err)
+	}
+	out := strings.Join(logged, "\n")
+	for _, want := range []string{
+		`"msg"="collected Glance versions" "regions"=2 "failedRegions"=0 "versions"=3`,
+		`"step"="require-all-regions" "before"=3 "after"=2 "removed"=1 "queriedRegions"=2`,
+		`"step"="keep-latest" "before"=2 "after"=1 "removed"=1 "keepLatest"=1 "versionOffset"=0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %s, got:\n%s", want, out)
+		}
+	}
+}
+
 // RequireAllRegions must use the successfully-queried regions as the baseline, not the
 // configured list: a version present in every reachable region is kept even when another
 // region failed to be queried.
@@ -472,7 +528,7 @@ func TestGetVersionsRequireAllRegionsIgnoresFailedRegions(t *testing.T) {
 		failRegion = "region-fail"
 	)
 	imgsByRegion := map[string][]images.Image{
-		okRegion: {{ID: "uuid-ok", Name: imageName(testVersion)}},
+		okRegion: {{ID: "uuid-ok", Name: imageName(testVersion), CreatedAt: testCreatedAt}},
 	}
 	g := newTestGlance(t, GlanceParams{Regions: []string{okRegion, failRegion}, RequireAllRegions: true}, imgsByRegion)
 	g.listImages = func(ctx context.Context, provider *gophercloud.ProviderClient, region string) ([]images.Image, error) {
@@ -488,5 +544,64 @@ func TestGetVersionsRequireAllRegionsIgnoresFailedRegions(t *testing.T) {
 	}
 	if len(versions) != 1 {
 		t.Fatalf("got %d versions, want 1 (a failed region must not wipe out versions): %+v", len(versions), versions)
+	}
+}
+
+// PublishedAt is the image creation time; across regions the oldest wins, since
+// a version is published as soon as its first regional image exists.
+func TestGetVersionsSetsPublishedAt(t *testing.T) {
+	const (
+		region1 = "region1"
+		region2 = "region2"
+	)
+	early := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	late := time.Date(2025, 1, 3, 0, 0, 0, 0, time.UTC)
+	imgsByRegion := map[string][]images.Image{
+		region1: {{ID: "uuid-1", Name: imageName(testVersion), CreatedAt: early}},
+		region2: {{ID: "uuid-2", Name: imageName(testVersion), CreatedAt: late}},
+	}
+	g := newTestGlance(t, GlanceParams{Regions: []string{region1, region2}}, imgsByRegion)
+
+	versions, err := g.GetVersions(context.Background())
+	if err != nil {
+		t.Fatalf("GetVersions: %v", err)
+	}
+	if len(versions) != 1 {
+		t.Fatalf("got %d versions, want 1", len(versions))
+	}
+	if !versions[0].PublishedAt.Equal(early) {
+		t.Errorf("PublishedAt = %v, want %v (oldest regional image)", versions[0].PublishedAt, early)
+	}
+}
+
+// An image without a creation time cannot be dated, so the source skips it
+// rather than returning a version with no PublishedAt.
+func TestGetVersionsSkipsImagesWithoutCreatedAt(t *testing.T) {
+	const otherVersion = "1999.2.0"
+	imgs := []images.Image{
+		{ID: "undated", Name: imageName(testVersion)},
+		{ID: "dated", Name: imageName(otherVersion), CreatedAt: testCreatedAt},
+		// An undated active image must not shadow the dated queued one of its version.
+		{ID: "undated-active", Name: imageName("1999.3.0"), Status: images.ImageStatusActive},
+		{ID: "dated-queued", Name: imageName("1999.3.0"), Status: images.ImageStatusQueued, CreatedAt: testCreatedAt},
+	}
+	g := newRawTestGlance(t, GlanceParams{Regions: []string{testRegion}}, map[string][]images.Image{testRegion: imgs})
+	// Default verbosity: the skip must be visible without enabling debug logs.
+	var logged []string
+	g.log = funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{})
+
+	versions, err := g.GetVersions(context.Background())
+	if err != nil {
+		t.Fatalf("GetVersions: %v", err)
+	}
+	if len(logged) == 0 || !strings.Contains(strings.Join(logged, "\n"), "skipping image without creation time") {
+		t.Errorf("want the skipped undated image logged at default verbosity, got %q", logged)
+	}
+	got := map[string]time.Time{}
+	for _, v := range versions {
+		got[v.Version] = v.PublishedAt
+	}
+	if len(got) != 2 || !got[otherVersion].Equal(testCreatedAt) || !got["1999.3.0"].Equal(testCreatedAt) {
+		t.Errorf("want only %s and 1999.3.0 with PublishedAt %v, got %+v", otherVersion, testCreatedAt, versions)
 	}
 }

@@ -656,7 +656,9 @@ spec:
                                 type: array
                             type: object
                           insecure:
-                            description: Insecure disables TLS
+                            description: |-
+                              Insecure disables TLS: the registry, and for machine image sources the
+                              Keppel API that supplies the publish times, are spoken to over plain HTTP.
                             type: boolean
                           password:
                             description: Password for authentication
@@ -675,6 +677,36 @@ spec:
                             - key
                             - name
                             - namespace
+                            type: object
+                          publishedAt:
+                            description: |-
+                              PublishedAt configures where the publish time of each image comes from.
+                              Only applies when this OCI source is used for machine image updates (not for
+                              Kubernetes version sources). When omitted, Keppel is used with the API host
+                              being the registry.
+                            properties:
+                              keppel:
+                                description: |-
+                                  Keppel configures the Keppel implementation. It is optional: Keppel
+                                  without it uses the registry of the source as API host.
+                                properties:
+                                  apiHost:
+                                    description: |-
+                                      APIHost is the hostname[:port] serving the Keppel API. It defaults to the
+                                      registry of the source. The anycast host (keppel.global.cloud.sap) does not
+                                      serve the Keppel API, so set this to a regional host when the registry is
+                                      the anycast one. Replica regions report their own, later push times, so use
+                                      the region that holds the full copy.
+                                    pattern: ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$
+                                    type: string
+                                type: object
+                              type:
+                                default: Keppel
+                                description: Type selects the implementation. Keppel
+                                  is the only one for now.
+                                enum:
+                                - Keppel
+                                type: string
                             type: object
                           registry:
                             description: Registry contains the hostname and port of
@@ -730,6 +762,23 @@ spec:
                             pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
                             type: string
                           type: array
+                        classification:
+                          description: Classification tunes how source versions are
+                            staged and classified.
+                          properties:
+                            stabilizationPeriod:
+                              description: |-
+                                StabilizationPeriod is the minimum time a version must have existed in the
+                                source registry before it enters the CloudProfile. Age is measured from the
+                                version's publish time (registry push timestamp). Versions that are younger
+                                are withheld; versions already referenced by a Shoot are never withheld.
+                                A version without a known publish time is withheld while this is set.
+                                Unset or zero disables the delay.
+                              type: string
+                              x-kubernetes-validations:
+                              - message: stabilizationPeriod must not be negative
+                                rule: duration(self) >= duration('0s')
+                          type: object
                       type: object
                     imageName:
                       description: ImageName is the name of the image to maintain
@@ -881,7 +930,9 @@ spec:
                                   type: array
                               type: object
                             insecure:
-                              description: Insecure disables TLS
+                              description: |-
+                                Insecure disables TLS: the registry, and for machine image sources the
+                                Keppel API that supplies the publish times, are spoken to over plain HTTP.
                               type: boolean
                             password:
                               description: Password for authentication
@@ -900,6 +951,36 @@ spec:
                               - key
                               - name
                               - namespace
+                              type: object
+                            publishedAt:
+                              description: |-
+                                PublishedAt configures where the publish time of each image comes from.
+                                Only applies when this OCI source is used for machine image updates (not for
+                                Kubernetes version sources). When omitted, Keppel is used with the API host
+                                being the registry.
+                              properties:
+                                keppel:
+                                  description: |-
+                                    Keppel configures the Keppel implementation. It is optional: Keppel
+                                    without it uses the registry of the source as API host.
+                                  properties:
+                                    apiHost:
+                                      description: |-
+                                        APIHost is the hostname[:port] serving the Keppel API. It defaults to the
+                                        registry of the source. The anycast host (keppel.global.cloud.sap) does not
+                                        serve the Keppel API, so set this to a regional host when the registry is
+                                        the anycast one. Replica regions report their own, later push times, so use
+                                        the region that holds the full copy.
+                                      pattern: ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$
+                                      type: string
+                                  type: object
+                                type:
+                                  default: Keppel
+                                  description: Type selects the implementation. Keppel
+                                    is the only one for now.
+                                  enum:
+                                  - Keppel
+                                  type: string
                               type: object
                             registry:
                               description: Registry contains the hostname and port
