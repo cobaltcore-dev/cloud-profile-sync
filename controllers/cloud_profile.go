@@ -193,7 +193,9 @@ func (r *Reconciler) prepareMachineImageUpdate(
 			return nil, nil, nil, err
 		}
 	}
-	source, err := r.selectSource(ctx, log, update.Source)
+	// Sources do not know the image they serve; the logger carries it so their
+	// filter step logs name it like the pipeline steps do.
+	source, err := r.selectSource(ctx, log.WithValues("image", update.ImageName), update.Source)
 	if err != nil {
 		return nil, nil, nil, err
 	}

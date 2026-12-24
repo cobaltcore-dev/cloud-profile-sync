@@ -507,6 +507,55 @@ var _ = Describe("OCI imageFilter", func() {
 		Expect(versionStrings).To(ConsistOf("2.0.0", "3.0.0"))
 	})
 
+	It("logs how many images the image filter removed, at default verbosity", func(ctx SpecContext) {
+		repo, err := remote.NewRepository(registryAddr + "/filter-logged")
+		Expect(err).To(Succeed())
+		repo.PlainHTTP = true
+		pushImage(ctx, repo, "1.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_pxe", "version": "1.0.0"})
+		pushImage(ctx, repo, "2.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_usi", "version": "2.0.0"})
+		pushImage(ctx, repo, "3.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_pxe", "version": "3.0.0"})
+
+		var logged []string
+		// The controller hands sources a logger that already carries the image name.
+		log := funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{}).WithValues("image", "gardenlinux")
+		params := ocirepo.Params{Registry: registryAddr, Repository: "filter-logged", Insecure: true}
+		filter := &v1alpha1.ImageFilter{RequiredFeatureSetValues: []string{"_usi"}}
+		o, err := oci.NewOCI(params, 4, log, nil, filter, testPushTimes(params.Registry, params.Repository))
+		Expect(err).To(Succeed())
+		versions, err := o.GetVersions(ctx)
+		Expect(err).To(Succeed())
+		Expect(versions).To(HaveLen(1))
+
+		Expect(logged).To(ContainElement(And(
+			ContainSubstring(`"msg"="applied filter step"`),
+			ContainSubstring(`"image"="gardenlinux"`),
+			ContainSubstring(`"step"="image-filter" "before"=3 "after"=1 "removed"=2`),
+			ContainSubstring("_usi"),
+		)))
+		Expect(logged).To(ContainElement(And(
+			ContainSubstring(`"msg"="collected OCI images"`),
+			ContainSubstring(`"listed"=3`),
+			ContainSubstring(`"fetched"=3`),
+			ContainSubstring(`"afterFilter"=1`),
+		)))
+	})
+
+	It("does not log an image filter step when no filter is configured", func(ctx SpecContext) {
+		repo, err := remote.NewRepository(registryAddr + "/filter-unlogged")
+		Expect(err).To(Succeed())
+		repo.PlainHTTP = true
+		pushImage(ctx, repo, "1.0.0", map[string]string{"architecture": "amd64", "version": "1.0.0"})
+
+		var logged []string
+		log := funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{})
+		params := ocirepo.Params{Registry: registryAddr, Repository: "filter-unlogged", Insecure: true}
+		o, err := oci.NewOCI(params, 4, log, nil, nil, testPushTimes(params.Registry, params.Repository))
+		Expect(err).To(Succeed())
+		_, err = o.GetVersions(ctx)
+		Expect(err).To(Succeed())
+		Expect(logged).NotTo(ContainElement(ContainSubstring("image-filter")))
+	})
+
 	It("returns empty when no images pass the filter", func(ctx SpecContext) {
 		repo, err := remote.NewRepository(registryAddr + "/filter-none")
 		Expect(err).To(Succeed())
@@ -572,6 +621,10 @@ var _ = Describe("OCI imageFilter", func() {
 
 			versions, err := o.GetVersions(ctx)
 			Expect(err).To(Succeed())
+			Expect(logged).To(ContainElement(And(
+				ContainSubstring(`"msg"="applied filter step"`),
+				ContainSubstring(`"step"="push-time" "before"=3 "after"=2 "removed"=1`),
+			)))
 			Expect(logged).To(ContainElement(And(
 				ContainSubstring("skipping tags without a push time"),
 				ContainSubstring(`"count"=1`),

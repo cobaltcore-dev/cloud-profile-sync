@@ -218,6 +218,31 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 		})
 	})
 
+	Describe("step summary", func() {
+		It("logs how many versions the step removed and force-deprecated", func() {
+			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{
+				BlockedVersions:        []string{"1.0.0", "2.0.0"},
+				AllowedVersionPatterns: []string{"*"},
+			}, "2.0.0")
+			got := lc.FilterByBlocklist([]ossync.SourceImage{{Version: "1.0.0"}, {Version: "2.0.0"}, {Version: "3.0.0"}, {Version: "4.0.0"}})
+			Expect(versionsOf(got)).To(Equal([]string{"2.0.0", "3.0.0", "4.0.0"}))
+			Expect(logs()).To(ContainSubstring(`"msg"="applied filter step" "step"="blocklist-allowlist" "before"=4 "after"=3 "removed"=1 "image"="test"`))
+			Expect(logs()).To(ContainSubstring(`"image"="test" "blockedVersions"=2 "allowedVersionPatterns"=1 "forceDeprecated"=1`))
+		})
+
+		It("logs the step even when nothing was removed", func() {
+			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"9.9.9"}})
+			Expect(lc.FilterByBlocklist([]ossync.SourceImage{{Version: "1.0.0"}})).To(HaveLen(1))
+			Expect(logs()).To(ContainSubstring(`"step"="blocklist-allowlist" "before"=1 "after"=1 "removed"=0`))
+		})
+
+		It("does not log a step when no blocklist or allowlist is configured", func() {
+			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{})
+			_ = lc.FilterByBlocklist([]ossync.SourceImage{{Version: "1.0.0"}})
+			Expect(logs()).To(BeEmpty())
+		})
+	})
+
 	Describe("everything excluded", func() {
 		It("returns an empty result and logs when all versions are excluded", func() {
 			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"9999.*"}})
@@ -229,7 +254,7 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 		It("does not log for an empty source", func() {
 			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"9999.*"}})
 			Expect(lc.FilterByBlocklist(nil)).To(BeEmpty())
-			Expect(logs()).To(BeEmpty())
+			Expect(logs()).NotTo(ContainSubstring("all versions excluded"))
 		})
 	})
 })
@@ -306,7 +331,14 @@ var _ = Describe("ImageLifecycle.FilterByStabilization", func() {
 				{Version: "4.0.0", PublishedAt: publishedAgo(time.Hour)},
 			})
 			Expect(versionsOf(out)).To(Equal([]string{"1.0.0", "2.0.0"}))
-			Expect(logs()).To(ContainSubstring("withheld"))
+			Expect(logs()).To(ContainSubstring(`"msg"="applied filter step" "step"="stabilization" "before"=4 "after"=2 "removed"=2 "image"="test"`))
+			Expect(logs()).To(ContainSubstring(`"stabilizationPeriod"="168h0m0s" "keptBecauseReferenced"=0`))
+		})
+
+		It("logs the step even when nothing was withheld", func() {
+			lc, logs := newLifecycle(withPeriod(week))
+			Expect(lc.FilterByStabilization([]ossync.SourceImage{{Version: "1.0.0", PublishedAt: publishedAgo(30 * 24 * time.Hour)}})).To(HaveLen(1))
+			Expect(logs()).To(ContainSubstring(`"step"="stabilization" "before"=1 "after"=1 "removed"=0`))
 		})
 
 		It("keeps a version published exactly one period ago", func() {
@@ -332,13 +364,15 @@ var _ = Describe("ImageLifecycle.FilterByStabilization", func() {
 		})
 
 		It("keeps a young version that a Shoot references, by tag or clean version", func() {
-			lc, _ := newLifecycle(withPeriod(week), "1.0.0", "2.0.0")
+			lc, logs := newLifecycle(withPeriod(week), "1.0.0", "2.0.0")
 			out := lc.FilterByStabilization([]ossync.SourceImage{
 				{Version: "1.0.0", PublishedAt: publishedAgo(time.Hour)},
 				{Version: "tag-2", CleanVersion: "2.0.0", PublishedAt: publishedAgo(time.Hour)},
 				{Version: "3.0.0", PublishedAt: publishedAgo(time.Hour)},
 			})
 			Expect(versionsOf(out)).To(Equal([]string{"1.0.0", "tag-2"}))
+			Expect(logs()).To(ContainSubstring(`"before"=3 "after"=2 "removed"=1`))
+			Expect(logs()).To(ContainSubstring(`"keptBecauseReferenced"=2`))
 		})
 
 		It("does not mutate its input", func() {
@@ -354,7 +388,7 @@ var _ = Describe("ImageLifecycle.FilterByStabilization", func() {
 		It("handles empty input", func() {
 			lc, logs := newLifecycle(withPeriod(week))
 			Expect(lc.FilterByStabilization(nil)).To(BeEmpty())
-			Expect(logs()).To(BeEmpty())
+			Expect(logs()).To(ContainSubstring(`"before"=0 "after"=0 "removed"=0`))
 		})
 	})
 })

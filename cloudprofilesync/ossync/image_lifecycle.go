@@ -60,21 +60,21 @@ func (il *ImageLifecycle) FilterByStabilization(images []SourceImage) []SourceIm
 
 	cutoff := il.Now.Add(-period)
 	kept := make([]SourceImage, 0, len(images))
-	withheld := 0
+	tooYoungKept := 0
 	for _, img := range images {
 		tooYoung := img.PublishedAt.IsZero() || img.PublishedAt.After(cutoff)
+		if tooYoung && il.isReferenced(img) {
+			tooYoungKept++
+		}
 		if tooYoung && !il.isReferenced(img) {
-			withheld++
 			il.Log.V(1).Info("withholding version within stabilization period", "image", il.ImageName,
 				"version", img.effectiveVersion(), "publishedAt", img.PublishedAt, "stabilizationPeriod", period.String())
 			continue
 		}
 		kept = append(kept, img)
 	}
-	if withheld > 0 {
-		il.Log.Info("withheld versions by stabilization period", "image", il.ImageName,
-			"stabilizationPeriod", period.String(), "withheld", withheld)
-	}
+	LogFilterStep(il.Log, "stabilization", len(images), len(kept), "image", il.ImageName,
+		"stabilizationPeriod", period.String(), "keptBecauseReferenced", tooYoungKept)
 	return kept
 }
 
@@ -105,6 +105,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 	}
 
 	kept := make([]SourceImage, 0, len(images))
+	forceDeprecated := 0
 	for _, img := range images {
 		if isIncluded(img, blocked, patterns) {
 			kept = append(kept, img)
@@ -116,7 +117,11 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
 			"image", il.ImageName, "version", img.effectiveVersion())
 		kept = append(kept, il.deprecatedImage(img))
+		forceDeprecated++
 	}
+	LogFilterStep(il.Log, "blocklist-allowlist", len(images), len(kept), "image", il.ImageName,
+		"blockedVersions", len(il.Config.BlockedVersions), "allowedVersionPatterns", len(il.Config.AllowedVersionPatterns),
+		"forceDeprecated", forceDeprecated)
 	if len(kept) == 0 && len(images) > 0 {
 		il.Log.Info("all versions excluded by blocklist/allowlist; nothing written for this image",
 			"image", il.ImageName)

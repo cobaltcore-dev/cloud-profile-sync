@@ -110,6 +110,19 @@ type VersionFilter interface {
 	Filter(images []SourceImage) []SourceImage
 }
 
+// LogFilterStep reports how many versions one step of the machine image
+// pipeline let through, so the reduction can be followed step by step in the
+// logs. Every source and pipeline step logs through it, so all of them share
+// the keys step, before, after and removed; the caller adds step-specific
+// details, and the image name when its logger does not already carry it. It
+// logs at Info level, for every step that is configured, even if it removed
+// nothing.
+func LogFilterStep(log logr.Logger, step string, before, after int, keysAndValues ...any) {
+	log.Info("applied filter step", append([]any{
+		"step", step, "before", before, "after", after, "removed", before - after,
+	}, keysAndValues...)...)
+}
+
 func validateImageVersions(log logr.Logger, versions []SourceImage) []SourceImage {
 	filtered := make([]SourceImage, 0, len(versions))
 	for _, version := range versions {
@@ -187,7 +200,10 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve image versions from OCI registry: %w", err)
 	}
+	iu.Log.Info("fetched versions from source", "image", iu.ImageName, "count", len(sourceImages))
+	fetched := len(sourceImages)
 	sourceImages = validateImageVersions(iu.Log, sourceImages)
+	LogFilterStep(iu.Log, "validation", fetched, len(sourceImages), "image", iu.ImageName)
 	if iu.MinVersionForUpdate == nil && slices.ContainsFunc(sourceImages, func(si SourceImage) bool {
 		return si.SupportInPlaceUpdate
 	}) {
@@ -204,7 +220,9 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 		return cmp.Compare(a.Version, b.Version)
 	})
 	if iu.Filter != nil {
+		before := len(sourceImages)
 		sourceImages = iu.Filter.Filter(sourceImages)
+		LogFilterStep(iu.Log, "garbage-collection", before, len(sourceImages), "image", iu.ImageName)
 	}
 	return sourceImages, nil
 }

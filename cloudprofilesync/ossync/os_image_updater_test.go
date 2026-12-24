@@ -5,10 +5,12 @@ package ossync_test
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -719,6 +721,41 @@ var _ = Describe("ImageUpdater", func() {
 			var cpSpec gardencorev1beta1.CloudProfileSpec
 			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
 			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(2))
+		})
+
+		It("logs how many versions each step of Fetch removed", func(ctx SpecContext) {
+			mockSource.images = []ossync.SourceImage{
+				{Version: "1.0.0", Architectures: []string{"amd64"}},
+				{Version: "2.0.0", Architectures: []string{"amd64"}},
+				{Version: "3.0.0", Architectures: []string{"amd64"}},
+				{Version: "no-arch", Architectures: nil},
+				{Version: "not-a-version", Architectures: []string{"amd64"}},
+			}
+			var logs strings.Builder
+			updater := ossync.ImageUpdater{
+				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
+				Source:    &mockSource,
+				ImageName: "test",
+				Filter:    &captureFilter{drop: "1.0.0"},
+			}
+			var cpSpec gardencorev1beta1.CloudProfileSpec
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+			Expect(logs.String()).To(ContainSubstring(`"msg"="fetched versions from source" "image"="test" "count"=5`))
+			Expect(logs.String()).To(ContainSubstring(`"msg"="applied filter step" "step"="validation" "before"=5 "after"=3 "removed"=2 "image"="test"`))
+			Expect(logs.String()).To(ContainSubstring(`"step"="garbage-collection" "before"=3 "after"=2 "removed"=1`))
+		})
+
+		It("does not log a garbage collection step when Filter is nil", func(ctx SpecContext) {
+			mockSource.images = []ossync.SourceImage{{Version: "1.0.0", Architectures: []string{"amd64"}}}
+			var logs strings.Builder
+			updater := ossync.ImageUpdater{
+				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
+				Source:    &mockSource,
+				ImageName: "test",
+			}
+			var cpSpec gardencorev1beta1.CloudProfileSpec
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+			Expect(logs.String()).NotTo(ContainSubstring("garbage-collection"))
 		})
 	})
 

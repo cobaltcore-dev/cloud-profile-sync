@@ -487,6 +487,38 @@ func TestGetVersionsRequireAllRegions(t *testing.T) {
 	}
 }
 
+// Each Glance filter step reports how many versions it removed.
+func TestGetVersionsLogsFilterSteps(t *testing.T) {
+	imgsByRegion := map[string][]images.Image{
+		"region1": {
+			{ID: "a1", Name: imageName("1.0.0")},
+			{ID: "a2", Name: imageName("2.0.0")},
+			{ID: "a3", Name: imageName("3.0.0")},
+		},
+		"region2": {
+			{ID: "b2", Name: imageName("2.0.0")},
+			{ID: "b3", Name: imageName("3.0.0")},
+		},
+	}
+	g := newTestGlance(t, GlanceParams{Regions: []string{"region1", "region2"}, RequireAllRegions: true, KeepLatest: 1}, imgsByRegion)
+	var logged []string
+	g.log = funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{})
+
+	if _, err := g.GetVersions(context.Background()); err != nil {
+		t.Fatalf("GetVersions: %v", err)
+	}
+	out := strings.Join(logged, "\n")
+	for _, want := range []string{
+		`"msg"="collected Glance versions" "regions"=2 "failedRegions"=0 "versions"=3`,
+		`"step"="require-all-regions" "before"=3 "after"=2 "removed"=1 "queriedRegions"=2`,
+		`"step"="keep-latest" "before"=2 "after"=1 "removed"=1 "keepLatest"=1 "versionOffset"=0`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %s, got:\n%s", want, out)
+		}
+	}
+}
+
 // RequireAllRegions must use the successfully-queried regions as the baseline, not the
 // configured list: a version present in every reachable region is kept even when another
 // region failed to be queried.
