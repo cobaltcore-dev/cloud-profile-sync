@@ -730,6 +730,23 @@ spec:
                             pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
                             type: string
                           type: array
+                        classification:
+                          description: Classification tunes how source versions are
+                            staged and classified.
+                          properties:
+                            stabilizationPeriod:
+                              description: |-
+                                StabilizationPeriod is the minimum time a version must have existed in the
+                                source registry before it enters the CloudProfile. Age is measured from the
+                                version's publish time (registry push timestamp). Versions that are younger
+                                are withheld; versions already referenced by a Shoot are never withheld.
+                                A version without a known publish time is withheld while this is set.
+                                Unset or zero disables the delay.
+                              type: string
+                              x-kubernetes-validations:
+                              - message: stabilizationPeriod must not be negative
+                                rule: duration(self) >= duration('0s')
+                          type: object
                       type: object
                     imageName:
                       description: ImageName is the name of the image to maintain

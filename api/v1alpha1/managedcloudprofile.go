@@ -158,7 +158,23 @@ type MachineImageConfig struct {
 	// +kubebuilder:validation:items:Pattern=`^(\*|0|[1-9][0-9]*)(\.(\*|0|[1-9][0-9]*)){0,2}$`
 	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 
-	// Classification is added in #1594.
+	// Classification tunes how source versions are staged and classified.
+	// +optional
+	Classification *ClassificationConfig `json:"classification,omitempty"`
+}
+
+// ClassificationConfig controls the staging and lifecycle classification of
+// source versions for a single machine image.
+type ClassificationConfig struct {
+	// StabilizationPeriod is the minimum time a version must have existed in the
+	// source registry before it enters the CloudProfile. Age is measured from the
+	// version's publish time (registry push timestamp). Versions that are younger
+	// are withheld; versions already referenced by a Shoot are never withheld.
+	// A version without a known publish time is withheld while this is set.
+	// Unset or zero disables the delay.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
+	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
 }
 
 // ImageFilter defines admission criteria for source images.
