@@ -39,6 +39,39 @@ type ImageLifecycle struct {
 	Now time.Time
 }
 
+func (il *ImageLifecycle) stabilizationEnabled() bool {
+	return il.Config != nil && il.Config.Classification != nil &&
+		il.Config.Classification.StabilizationPeriod != nil && il.Config.Classification.StabilizationPeriod.Duration > 0
+}
+
+// FilterByStabilization withholds versions published less than the configured
+// StabilizationPeriod ago, and is a no-op when it is unset or not positive. A
+// version a Shoot references is always kept.
+func (il *ImageLifecycle) FilterByStabilization(images []SourceImage) []SourceImage {
+	if !il.stabilizationEnabled() {
+		return images
+	}
+	period := il.Config.Classification.StabilizationPeriod.Duration
+
+	cutoff := il.Now.Add(-period)
+	kept := make([]SourceImage, 0, len(images))
+	tooYoungKept := 0
+	for _, img := range images {
+		if img.PublishedAt.IsZero() || img.PublishedAt.After(cutoff) {
+			if !il.isReferenced(img) {
+				il.Log.V(1).Info("withholding version within stabilization period", "image", il.ImageName,
+					"version", img.effectiveVersion(), "publishedAt", img.PublishedAt, "stabilizationPeriod", period.String())
+				continue
+			}
+			tooYoungKept++
+		}
+		kept = append(kept, img)
+	}
+	LogFilterStep(il.Log, "stabilization", len(images), len(kept), "image", il.ImageName,
+		"stabilizationPeriod", period.String(), "keptBecauseReferenced", tooYoungKept)
+	return kept
+}
+
 // FilterByBlocklist removes versions that are blocked or do not match the
 // allowlist. A version that is excluded but still referenced by a Shoot is not
 // dropped: it is kept with Classification force-set to Deprecated and
@@ -66,6 +99,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 	}
 
 	kept := make([]SourceImage, 0, len(images))
+	forceDeprecated := 0
 	for _, img := range images {
 		if isIncluded(img, blocked, patterns) {
 			kept = append(kept, img)
@@ -77,7 +111,11 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
 			"image", il.ImageName, "version", img.effectiveVersion())
 		kept = append(kept, il.deprecatedImage(img))
+		forceDeprecated++
 	}
+	LogFilterStep(il.Log, "blocklist-allowlist", len(images), len(kept), "image", il.ImageName,
+		"blockedVersions", len(il.Config.BlockedVersions), "allowedVersionPatterns", len(il.Config.AllowedVersionPatterns),
+		"forceDeprecated", forceDeprecated)
 	if len(kept) == 0 && len(images) > 0 {
 		il.Log.Info("all versions excluded by blocklist/allowlist; nothing written for this image",
 			"image", il.ImageName)
