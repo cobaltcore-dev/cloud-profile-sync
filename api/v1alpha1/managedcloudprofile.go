@@ -102,6 +102,7 @@ type SecretReference struct {
 	Key string `json:"key"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.source.oci) || (has(self.enrichment) && size(self.enrichment) > 0)",message="an OCI source needs at least one enrichment: it supplies the publish time of the images"
 type MachineImageUpdate struct {
 	// Source contains configuration for a source for machine images.
 	Source MachineImageUpdateSource `json:"source"`

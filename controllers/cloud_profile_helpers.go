@@ -19,18 +19,12 @@ import (
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/k8ssync/source/landscape"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ocirepo"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync"
+	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/enrichment/keppel"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/provider/ironcore"
 	osprovider "github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/provider/openstack"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/source/glance"
 	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/source/oci"
 )
-
-// DefaultOCISourceFactory is the default implementation of OCISourceFactory.
-type DefaultOCISourceFactory struct{}
-
-func (f *DefaultOCISourceFactory) Create(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (ossync.Source, error) {
-	return oci.NewOCI(params, parallel, log, featureToCapabilityMap, imageFilter)
-}
 
 // selectSource constructs the machine image Source configured on the update.
 func (r *Reconciler) selectSource(ctx context.Context, log logr.Logger, src v1alpha1.MachineImageUpdateSource) (ossync.Source, error) {
@@ -49,17 +43,35 @@ func (r *Reconciler) newOCISource(ctx context.Context, log logr.Logger, src *v1a
 	if err != nil {
 		return nil, err
 	}
-	source, err := r.OCISourceFactory.Create(ocirepo.Params{
+	params := ocirepo.Params{
 		Registry:   src.Registry,
 		Repository: src.Repository,
 		Username:   src.Username,
 		Password:   string(password),
 		Insecure:   src.Insecure,
-	}, 1, log, src.FeatureToCapabilityMap, src.ImageFilter)
+	}
+	source, err := oci.NewOCI(params, 1, log, src.FeatureToCapabilityMap, src.ImageFilter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize OCI source: %w", err)
 	}
 	return source, nil
+}
+
+// enrichersFor builds one enricher per enrichment entry, in order.
+func enrichersFor(update v1alpha1.MachineImageUpdate) ([]ossync.Enricher, error) {
+	if update.Source.OCI != nil && len(update.Enrichment) == 0 {
+		return nil, errors.New("an OCI source needs at least one enrichment: it supplies the publish time of the images")
+	}
+	enrichers := make([]ossync.Enricher, 0, len(update.Enrichment))
+	for i, entry := range update.Enrichment {
+		switch {
+		case entry.Keppel != nil:
+			enrichers = append(enrichers, keppel.New(entry.Keppel))
+		default:
+			return nil, fmt.Errorf("enrichment %d: no provider is set", i+1)
+		}
+	}
+	return enrichers, nil
 }
 
 func (r *Reconciler) newGlanceSource(ctx context.Context, log logr.Logger, g *v1alpha1.GlanceSource) (ossync.Source, error) {

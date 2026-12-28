@@ -40,7 +40,7 @@ type SourceImage struct {
 	// images are not region-specific (e.g. OCI).
 	Regions []RegionImage
 	// PublishedAt is when the version was published (registry push time for OCI,
-	// image creation time for Glance). Zero when it is not known.
+	// image creation time for Glance). Fetch drops images that have none.
 	PublishedAt time.Time
 	// Classification is the lifecycle state of the image version. Nil means unset (supported).
 	Classification *gardenerv1beta1.VersionClassification
@@ -150,8 +150,10 @@ func validateImageVersions(log logr.Logger, versions []SourceImage) []SourceImag
 }
 
 type ImageUpdater struct {
-	Log                 logr.Logger
-	Source              Source
+	Log    logr.Logger
+	Source Source
+	// Enrichers fill in what the source did not provide, in order.
+	Enrichers           []Enricher
 	Provider            Provider
 	ImageName           string
 	EnableCapabilities  bool
@@ -194,6 +196,14 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 	fetched := len(sourceImages)
 	sourceImages = validateImageVersions(iu.Log, sourceImages)
 	LogFilterStep(iu.Log, "validation", fetched, len(sourceImages), "image", iu.ImageName)
+	sourceImages, err = iu.enrich(ctx, sourceImages)
+	if err != nil {
+		return nil, err
+	}
+	sourceImages, err = iu.dropUndated(sourceImages)
+	if err != nil {
+		return nil, err
+	}
 	if iu.MinVersionForUpdate == nil && slices.ContainsFunc(sourceImages, func(si SourceImage) bool {
 		return si.SupportInPlaceUpdate
 	}) {

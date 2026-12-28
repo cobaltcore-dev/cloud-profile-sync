@@ -78,13 +78,15 @@ func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCap
 	if err != nil {
 		return nil, err
 	}
-	return &OCI{
+	o := &OCI{
 		log:                    log,
 		repo:                   repo,
 		sema:                   semaphore.NewWeighted(parallel),
 		featureToCapabilityMap: featureToCapabilityMap,
 		imageFilter:            imageFilter,
-	}, nil
+	}
+
+	return o, nil
 }
 
 func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
@@ -145,7 +147,7 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 			out <- Result[collectedImage]{
 				value: collectedImage{
 					image: ossync.SourceImage{
-						Version:              strings.ReplaceAll(tag, "_", "+"), // Follow the helm convention
+						Version:              ossync.NormalizeTag(tag), // Follow the helm convention
 						CleanVersion:         cleanVersion,
 						Architectures:        []string{arch},
 						Capabilities:         capabilities,

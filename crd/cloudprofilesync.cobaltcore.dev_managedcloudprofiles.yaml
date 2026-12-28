@@ -989,6 +989,11 @@ spec:
                   - provider
                   - source
                   type: object
+                  x-kubernetes-validations:
+                  - message: 'an OCI source needs at least one enrichment: it supplies
+                      the publish time of the images'
+                    rule: '!has(self.source.oci) || (has(self.enrichment) && size(self.enrichment)
+                      > 0)'
                 type: array
               machineImagesPaused:
                 description: |-

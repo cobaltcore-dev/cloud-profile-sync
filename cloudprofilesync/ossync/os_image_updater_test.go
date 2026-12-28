@@ -233,7 +233,7 @@ var _ = Describe("ImageUpdater", func() {
 		})
 
 		It("invokes the given provider", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{{Version: "1.0.0", Architectures: []string{"amd64"}}}
+			mockSource.images = []ossync.SourceImage{{Version: "1.0.0", Architectures: []string{"amd64"}, PublishedAt: mockPublishedAt}}
 			updater := ossync.ImageUpdater{
 				Log:       GinkgoLogr,
 				Source:    &mockSource,

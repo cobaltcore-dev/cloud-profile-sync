@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync/gc"
 )
 
 // ImageLifecycle applies the version classification pipeline to the source
@@ -85,7 +84,7 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 
 	blocked := make(map[string]struct{}, len(il.Config.BlockedVersions))
 	for _, v := range il.Config.BlockedVersions {
-		blocked[gc.NormalizeTag(v)] = struct{}{}
+		blocked[NormalizeTag(v)] = struct{}{}
 	}
 
 	patterns := make(versionPatterns, 0, len(il.Config.AllowedVersionPatterns))

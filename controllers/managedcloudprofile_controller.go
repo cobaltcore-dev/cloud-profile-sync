@@ -9,7 +9,6 @@ import (
 	"time"
 
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
-	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -18,28 +17,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/cobaltcore-dev/cloud-profile-sync/api/v1alpha1"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ocirepo"
-	"github.com/cobaltcore-dev/cloud-profile-sync/cloudprofilesync/ossync"
 )
 
 const (
 	CloudProfileAppliedConditionType string = "CloudProfileApplied"
 )
 
-// OCISourceFactory defines an interface for creating OCI sources.
-type OCISourceFactory interface {
-	Create(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (ossync.Source, error)
-}
-
-type RegistryClient interface {
-	GetTags(ctx context.Context, registry, repository string) (map[string]time.Time, error)
-}
-
 type Reconciler struct {
 	client.Client
-	OCISourceFactory     OCISourceFactory
-	RegistryProviderFunc func(registry string) (RegistryClient, error)
-	EnableCapabilities   bool
+	EnableCapabilities bool
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -118,12 +104,6 @@ func CloudProfileSpecToGardener(spec *v1alpha1.CloudProfileSpec) gardenerv1beta1
 
 // SetupWithManager attaches the controller to the given manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.OCISourceFactory == nil {
-		r.OCISourceFactory = &DefaultOCISourceFactory{}
-	}
-	if r.RegistryProviderFunc == nil {
-		r.RegistryProviderFunc = r.getRegistryProvider
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.ManagedCloudProfile{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&gardenerv1beta1.CloudProfile{}).
