@@ -106,6 +106,14 @@ type MachineImageUpdate struct {
 	// Source contains configuration for a source for machine images.
 	Source MachineImageUpdateSource `json:"source"`
 
+	// Enrichment lists where additional data about each image, such as its
+	// publish time, comes from. The entries are asked in order and the first one
+	// that knows an image decides. An OCI source needs at least one entry; a
+	// Glance source dates its images itself.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Enrichment []EnrichmentConfig `json:"enrichment,omitempty"`
+
 	// Provider contains configuration for a provider for machine images.
 	Provider MachineImageUpdateProvider `json:"provider"`
 
@@ -287,6 +295,36 @@ type OCI struct {
 	// absence produces CapabilityName: [false].
 	// +optional
 	FeatureToCapabilityMap map[string]string `json:"featureToCapabilityMap,omitempty"`
+}
+
+// EnrichmentConfig is one provider of additional data about the images of a
+// machine image update, such as the publish time. It is named by the block that
+// is set.
+// +kubebuilder:validation:XValidation:rule="has(self.keppel)",message="an enrichment needs a provider: keppel"
+type EnrichmentConfig struct {
+	// Keppel reads push times from the Keppel API.
+	// +optional
+	Keppel *KeppelEnrichment `json:"keppel,omitempty"`
+}
+
+// KeppelEnrichment configures reading push times from the Keppel API.
+type KeppelEnrichment struct {
+	// APIHost is the hostname[:port] serving the Keppel API. Name a regional host
+	// that holds the full copy: replicas report later push times and a global
+	// host may not serve the API.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`
+	APIHost string `json:"apiHost"`
+
+	// Repository is the repository whose push times are read, as
+	// <account>/<repository-path>.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^/]+/.+$`
+	Repository string `json:"repository"`
+
+	// Insecure speaks plain HTTP to the Keppel API.
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
 }
 
 type MachineImageUpdateProvider struct {

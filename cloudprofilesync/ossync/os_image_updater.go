@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blang/semver/v4"
@@ -50,6 +51,12 @@ type SourceImage struct {
 	// CloudProfile is normally preserved, but for a ForceExpire image the earlier
 	// of the two wins, so the version expires no later than ExpirationDate.
 	ForceExpire bool
+}
+
+// NormalizeTag converts a registry tag into SourceImage.Version form (helm
+// convention: "_" -> "+").
+func NormalizeTag(tag string) string {
+	return strings.ReplaceAll(tag, "_", "+")
 }
 
 // EarliestTime returns the earlier of two optional timestamps. A nil value means
