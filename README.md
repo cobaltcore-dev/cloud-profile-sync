@@ -70,6 +70,8 @@ spec:
         maxSupportedAge: 4320h
 ```
 
+`spec.garbageCollection` is deprecated and ignored; `maxSupportedAge` replaces it.
+
 Every version written into the CloudProfile gets a lifecycle, computed from the
 time it was published (the registry push time for OCI sources, the image creation
 time for Glance) on every reconcile:

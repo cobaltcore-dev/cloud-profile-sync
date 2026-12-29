@@ -585,6 +585,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		// One repository per spec: the registry keeps tags between specs.
 		const classifyRepo = "account/classify-repo"
 		const stableRepo = "account/classify-stable-repo"
+		const gcRepo = "account/classify-gc-repo"
 		const day = 24 * time.Hour
 		maxAge := v1alpha1.DefaultMaxSupportedAge
 
@@ -737,6 +738,26 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			Expect(err).ToNot(HaveOccurred())
 			_, second := legacyLifecycle(classifiedVersion(getCloudProfile(ctx, mcp.Name), "1.1.0"))
 			Expect(second.Time).To(Equal(first.Time), "the expiration date must not move between reconciles")
+
+			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+		})
+
+		It("accepts the deprecated garbageCollection and ignores it", func(ctx SpecContext) {
+			pushImage(ctx, gcRepo, "1.0.0", nil)
+			keppelAPI.setPushed(gcRepo, "1.0.0", publishedAgo(10*day))
+
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "classify-gc-mcp"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{classifyUpdate(gcRepo)}
+			mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{Enabled: true, MaxAge: metav1.Duration{Duration: time.Hour}}
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+			_, err := (&controllers.Reconciler{Client: k8sClient}).Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+			Expect(err).ToNot(HaveOccurred())
+			cp := getCloudProfile(ctx, mcp.Name)
+			Expect(versionsByMachineImage(cp, "classify-image")).To(ConsistOf("1.0.0"), "a 1h maxAge must not delete a 10d old version")
 
 			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())

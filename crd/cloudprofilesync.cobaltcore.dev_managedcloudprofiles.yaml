@@ -597,6 +597,22 @@ spec:
                 - kubernetes
                 - type
                 type: object
+              garbageCollection:
+                description: |-
+                  GarbageCollection is deprecated and ignored: use the machine image
+                  classification.maxSupportedAge instead. It is kept so that existing objects
+                  still apply.
+                properties:
+                  enabled:
+                    description: Enabled is ignored.
+                    type: boolean
+                  maxAge:
+                    description: MaxAge is ignored.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: maxAge must not be negative
+                      rule: duration(self) >= duration('0s')
+                type: object
               kubernetesUpdate:
                 description: KubernetesUpdate contains the source and provider information
                   to automate Kubernetes version updates.

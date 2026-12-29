@@ -25,6 +25,12 @@ type ManagedCloudProfileSpec struct {
 	// +optional
 	MachineImageUpdates []MachineImageUpdate `json:"machineImageUpdates,omitempty"`
 
+	// GarbageCollection is deprecated and ignored: use the machine image
+	// classification.maxSupportedAge instead. It is kept so that existing objects
+	// still apply.
+	// +optional
+	GarbageCollection *GarbageCollectionConfig `json:"garbageCollection,omitempty"`
+
 	// KubernetesUpdate contains the source and provider information to automate Kubernetes version updates.
 	// +optional
 	KubernetesUpdate *KubernetesVersionUpdateConfig `json:"kubernetesUpdate,omitempty"`
@@ -214,6 +220,17 @@ type ImageFilter struct {
 	// any of these values are excluded from the CloudProfile entirely.
 	// +optional
 	RequiredFeatureSetValues []string `json:"requiredFeatureSetValues,omitempty"`
+}
+
+// GarbageCollectionConfig is deprecated and has no effect.
+type GarbageCollectionConfig struct {
+	// Enabled is ignored.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// MaxAge is ignored.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="maxAge must not be negative"
+	MaxAge metav1.Duration `json:"maxAge,omitempty"`
 }
 
 type KubernetesVersionUpdateConfig struct {
