@@ -273,11 +273,25 @@ func (iu *ImageUpdater) Apply(
 	return machineImages, providerConfig, nil
 }
 
+// legacyClassification is the classification written on the entry named by the
+// image tag. Gardener rejects two versions with an explicit "supported" and the
+// same major.minor, and the tag of a flavor (2150.19.0-baremetal-sci-usi-...)
+// has the major.minor of its clean version (2150.19.0). So only the entry that
+// is the clean version says "supported"; a flavor tag is left unset, which
+// Gardener reads as supported too.
+func legacyClassification(src SourceImage) *gardenerv1beta1.VersionClassification {
+	if src.Classification != nil && *src.Classification == gardenerv1beta1.ClassificationSupported &&
+		src.Version != src.effectiveVersion() {
+		return nil
+	}
+	return src.Classification
+}
+
 func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage, existingVersions map[string]int, src SourceImage) {
 	if idx, exists := existingVersions[src.Version]; exists {
 		v := &image.Versions[idx]
 		v.Architectures = src.Architectures
-		v.Classification = src.Classification                          //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+		v.Classification = legacyClassification(src)                   //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		v.ExpirationDate = iu.resolveExpiration(src, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		v.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
 		return
@@ -293,8 +307,8 @@ func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage,
 	image.Versions = append(image.Versions, gardenerv1beta1.MachineImageVersion{
 		ExpirableVersion: gardenerv1beta1.ExpirableVersion{
 			Version:        src.Version,
-			Classification: src.Classification, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			ExpirationDate: src.ExpirationDate, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			Classification: legacyClassification(src), //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			ExpirationDate: src.ExpirationDate,        //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		},
 		Architectures:  src.Architectures,
 		InPlaceUpdates: buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate),

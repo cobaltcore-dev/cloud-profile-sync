@@ -340,6 +340,62 @@ var _ = Describe("ImageUpdater", func() {
 			))
 		})
 
+		It("writes supported only on the clean version, not on its flavor tags", func(ctx SpecContext) {
+			// Gardener rejects two explicit "supported" versions with the same major.minor.
+			supported := gardencorev1beta1.ClassificationSupported
+			deprecated := gardencorev1beta1.ClassificationDeprecated
+			flavor := func(version, clean, featureSet string, c *gardencorev1beta1.VersionClassification) ossync.SourceImage {
+				return ossync.SourceImage{
+					Version:        version,
+					CleanVersion:   clean,
+					Architectures:  []string{"amd64"},
+					Capabilities:   gardencorev1beta1.Capabilities{"architecture": {"amd64"}, "feature_set": {featureSet}},
+					Classification: c,
+				}
+			}
+			mockSource.images = []ossync.SourceImage{
+				flavor("2254.1.0-baremetal-sci-usi-amd64", "2254.1.0", "sci", &supported),
+				flavor("2254.1.0-baremetal-scibase-usi-amd64", "2254.1.0", "scibase", &supported),
+				flavor("2254.0.0-baremetal-sci-usi-amd64", "2254.0.0", "sci", &deprecated),
+			}
+			updater := ossync.ImageUpdater{
+				Log:                GinkgoLogr,
+				Source:             &mockSource,
+				ImageName:          "test",
+				EnableCapabilities: true,
+			}
+			cpSpec := cpSpecWithCaps()
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+
+			got := map[string]*gardencorev1beta1.VersionClassification{}
+			for _, v := range cpSpec.MachineImages[0].Versions {
+				got[v.Version] = v.Classification //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			}
+			Expect(got).To(HaveLen(5))
+			Expect(got["2254.1.0"]).To(HaveValue(Equal(supported)))
+			Expect(got["2254.1.0-baremetal-sci-usi-amd64"]).To(BeNil())
+			Expect(got["2254.1.0-baremetal-scibase-usi-amd64"]).To(BeNil())
+			Expect(got["2254.0.0"]).To(HaveValue(Equal(deprecated)))
+			Expect(got["2254.0.0-baremetal-sci-usi-amd64"]).To(HaveValue(Equal(deprecated)))
+		})
+
+		It("keeps supported on a tag that is the clean version", func(ctx SpecContext) {
+			supported := gardencorev1beta1.ClassificationSupported
+			mockSource.images = []ossync.SourceImage{{
+				Version:        "2254.0.0",
+				CleanVersion:   "2254.0.0",
+				Architectures:  []string{"amd64"},
+				Capabilities:   gardencorev1beta1.Capabilities{"architecture": {"amd64"}, "feature_set": {"sci"}},
+				Classification: &supported,
+			}}
+			updater := ossync.ImageUpdater{Log: GinkgoLogr, Source: &mockSource, ImageName: "test", EnableCapabilities: true}
+			cpSpec := cpSpecWithCaps()
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+
+			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(1))
+			Expect(cpSpec.MachineImages[0].Versions[0].Classification).To(HaveValue(Equal(supported))) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+		})
+
 		It("accumulates multiple flavors under the same clean version entry", func(ctx SpecContext) {
 			mockSource.images = []ossync.SourceImage{
 				{
