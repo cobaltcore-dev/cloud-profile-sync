@@ -80,7 +80,13 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 		versions = v
 	}
 
+	// The machine images and Kubernetes versions of the CloudProfile before and
+	// after the reconcile, for logging what changed. The closure replaces these
+	// slices, it does not modify them, so no copy is needed.
+	var imagesBefore, imagesAfter []gardenerv1beta1.MachineImage
+	var k8sBefore, k8sAfter []gardenerv1beta1.ExpirableVersion
 	op, err := controllerutil.CreateOrPatch(ctx, r.Client, &cloudProfile, func() error {
+		imagesBefore, k8sBefore = cloudProfile.Spec.MachineImages, cloudProfile.Spec.Kubernetes.Versions
 		if err := controllerutil.SetControllerReference(mcp, &cloudProfile, r.Scheme()); err != nil {
 			return err
 		}
@@ -102,6 +108,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 			cloudProfile.Spec.Kubernetes.Versions = versions
 		}
 		gardenerv1beta1.SetObjectDefaults_CloudProfile(&cloudProfile)
+		imagesAfter, k8sAfter = cloudProfile.Spec.MachineImages, cloudProfile.Spec.Kubernetes.Versions
 		return nil
 	})
 	log.V(1).Info("CloudProfile patch operation", "operation", op)
@@ -114,6 +121,10 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 			return nil
 		}
 		return fmt.Errorf("failed to create or patch CloudProfile: %w", err)
+	}
+	if op != controllerutil.OperationResultNone {
+		changes := append(diffMachineImages(imagesBefore, imagesAfter), diffKubernetesVersions(k8sBefore, k8sAfter)...)
+		log.Info("CloudProfile updated", "cloudProfile", cloudProfile.Name, "operation", op, "changes", logChanges(log, changes))
 	}
 	statusErr := r.patchStatusAndCondition(ctx, mcp, v1alpha1.SucceededReconcileStatus, metav1.Condition{
 		Type:               CloudProfileAppliedConditionType,
