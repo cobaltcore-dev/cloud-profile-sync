@@ -25,10 +25,6 @@ type ManagedCloudProfileSpec struct {
 	// +optional
 	MachineImageUpdates []MachineImageUpdate `json:"machineImageUpdates,omitempty"`
 
-	// GarbageCollection contains configuration for automated garbage collection
-	// +optional
-	GarbageCollection *GarbageCollectionConfig `json:"garbageCollection,omitempty"`
-
 	// KubernetesUpdate contains the source and provider information to automate Kubernetes version updates.
 	// +optional
 	KubernetesUpdate *KubernetesVersionUpdateConfig `json:"kubernetesUpdate,omitempty"`
@@ -229,17 +225,6 @@ type ImageFilter struct {
 	// any of these values are excluded from the CloudProfile entirely.
 	// +optional
 	RequiredFeatureSetValues []string `json:"requiredFeatureSetValues,omitempty"`
-}
-
-type GarbageCollectionConfig struct {
-	// Enabled toggles garbage collection for this image.
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// MaxAge defines the maximum age for images to keep. Images older than
-	// now - MaxAge are eligible for deletion.
-	// +optional
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="maxAge must not be negative"
-	MaxAge metav1.Duration `json:"maxAge,omitempty"`
 }
 
 type KubernetesVersionUpdateConfig struct {

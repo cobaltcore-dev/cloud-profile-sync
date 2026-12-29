@@ -68,9 +68,6 @@ spec:
         stabilizationPeriod: 168h
         # maxSupportedAge is how long a version stays usable. Default: 4320h (6 months).
         maxSupportedAge: 4320h
-  garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
-    enabled: true
-    maxAge: 168h
 ```
 
 Every version written into the CloudProfile gets a lifecycle, computed from the

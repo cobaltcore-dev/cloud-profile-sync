@@ -29,15 +29,14 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	base := &mcp.Spec.CloudProfile
 
-	// Shoots are needed to compute protected / referenced versions: for garbage
-	// collection, for deprecating excluded-but-referenced versions via the
-	// per-image blocklist/allowlist config, for exempting referenced versions
-	// from the stabilization period, and for keeping expired versions that a Shoot
-	// still uses. The classification of machine images always needs them.
-	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
-	needShootsForConfig := !mcp.Spec.MachineImagesPaused && len(mcp.Spec.MachineImageUpdates) > 0
+	// Shoots are needed to compute referenced versions: for deprecating
+	// excluded-but-referenced versions via the per-image blocklist/allowlist
+	// config, for exempting referenced versions from the stabilization period, and
+	// for keeping expired versions that a Shoot still uses. The classification of
+	// machine images always needs them.
+	needShootsForImages := !mcp.Spec.MachineImagesPaused && len(mcp.Spec.MachineImageUpdates) > 0
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
-	needShoots := needShootsForGC || needShootsForConfig || needShootsForK8s
+	needShoots := needShootsForImages || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
 	if needShoots {
 		shoots = &gardenerv1beta1.ShootList{}
@@ -215,13 +214,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	gcFilter, err := r.buildGCFilter(mcp, shoots, update)
-	if err != nil {
-		// Garbage collection is best-effort: an invalid GC config must not block
-		// the rest of the reconcile. Fall back to no GC filtering.
-		log.Error(err, "skipping garbage collection for machine image", "image", update.ImageName)
-		gcFilter = nil
-	}
 
 	updater := ossync.ImageUpdater{
 		Log:                 log,
@@ -232,7 +224,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		EnableCapabilities:  r.EnableCapabilities,
 		MinVersionForUpdate: update.MinVersionForUpdate,
 		UpdateStrategy:      update.UpdateStrategy,
-		Filter:              gcFilter,
 	}
 
 	sourceImages, err := updater.Fetch(ctx)

@@ -212,3 +212,28 @@ func truncateConditionMessage(msg string) string {
 	const suffix = "...[truncated]"
 	return msg[:maxConditionMessageLen-len(suffix)] + suffix
 }
+
+// referencedVersions returns the versions of the machine image that Shoots of the
+// CloudProfile use, normalized like SourceImage.Version.
+func referencedVersions(shoots *gardenerv1beta1.ShootList, cloudProfileName, imageName string) map[string]struct{} {
+	referenced := make(map[string]struct{})
+	// shoots is nil when nothing needs them (machine images paused or not
+	// configured, and no Kubernetes update).
+	if shoots == nil {
+		return referenced
+	}
+	for _, shoot := range shoots.Items {
+		if shoot.Spec.CloudProfile == nil || shoot.Spec.CloudProfile.Name != cloudProfileName {
+			continue
+		}
+		for _, worker := range shoot.Spec.Provider.Workers {
+			if worker.Machine.Image == nil || worker.Machine.Image.Name != imageName {
+				continue
+			}
+			if worker.Machine.Image.Version != nil {
+				referenced[ossync.NormalizeTag(*worker.Machine.Image.Version)] = struct{}{}
+			}
+		}
+	}
+	return referenced
+}

@@ -687,43 +687,8 @@ var _ = Describe("ImageUpdater", func() {
 		})
 	})
 
-	Describe("VersionFilter applied in Fetch", func() {
-		It("removes images rejected by the filter before Apply sees them", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{
-				{Version: "1.0.0", Architectures: []string{"amd64"}},
-				{Version: "2.0.0", Architectures: []string{"amd64"}},
-			}
-			filtered := &captureFilter{drop: "1.0.0"}
-			updater := ossync.ImageUpdater{
-				Log:       logr.Discard(),
-				Source:    &mockSource,
-				ImageName: "test",
-				Filter:    filtered,
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			versions := cpSpec.MachineImages[0].Versions
-			Expect(versions).To(HaveLen(1))
-			Expect(versions[0].Version).To(Equal("2.0.0"))
-		})
-
-		It("passes all images through when Filter is nil", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{
-				{Version: "1.0.0", Architectures: []string{"amd64"}},
-				{Version: "2.0.0", Architectures: []string{"amd64"}},
-			}
-			updater := ossync.ImageUpdater{
-				Log:       logr.Discard(),
-				Source:    &mockSource,
-				ImageName: "test",
-				Filter:    nil,
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(2))
-		})
-
-		It("logs how many versions each step of Fetch removed", func(ctx SpecContext) {
+	Describe("Fetch logging", func() {
+		It("logs how many versions the validation step removed", func(ctx SpecContext) {
 			mockSource.images = []ossync.SourceImage{
 				{Version: "1.0.0", Architectures: []string{"amd64"}},
 				{Version: "2.0.0", Architectures: []string{"amd64"}},
@@ -736,25 +701,10 @@ var _ = Describe("ImageUpdater", func() {
 				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
 				Source:    &mockSource,
 				ImageName: "test",
-				Filter:    &captureFilter{drop: "1.0.0"},
 			}
 			var cpSpec gardencorev1beta1.CloudProfileSpec
 			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
 			Expect(logs.String()).To(ContainSubstring(`"msg"="applied filter step" "step"="validation" "before"=5 "after"=3 "removed"=2 "image"="test"`))
-			Expect(logs.String()).To(ContainSubstring(`"step"="garbage-collection" "before"=3 "after"=2 "removed"=1`))
-		})
-
-		It("does not log a garbage collection step when Filter is nil", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{{Version: "1.0.0", Architectures: []string{"amd64"}}}
-			var logs strings.Builder
-			updater := ossync.ImageUpdater{
-				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
-				Source:    &mockSource,
-				ImageName: "test",
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			Expect(logs.String()).NotTo(ContainSubstring("garbage-collection"))
 		})
 	})
 

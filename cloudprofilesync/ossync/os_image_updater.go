@@ -98,13 +98,6 @@ type Provider interface {
 	Configure(providerConfig *runtime.RawExtension, versions []SourceImage) (*runtime.RawExtension, error)
 }
 
-// VersionFilter removes source images that should not be written into the
-// CloudProfile (e.g. garbage-collected stale versions). It is pure: it performs
-// no I/O and is applied inside Fetch after the versions are validated and sorted.
-type VersionFilter interface {
-	Filter(images []SourceImage) []SourceImage
-}
-
 // LogFilterStep logs how many versions a pipeline step let through, with the
 // same keys for every step: step, before, after and removed. Callers add
 // step-specific details.
@@ -173,9 +166,6 @@ type ImageUpdater struct {
 	// CloudProfile. It overrides any value already present for this image in the
 	// base spec (spec.cloudProfile.machineImages).
 	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy
-	// Filter, when set, removes source images (e.g. garbage-collected stale
-	// versions) after they are fetched. Nil means no filtering.
-	Filter VersionFilter
 }
 
 func (iu *ImageUpdater) resolveExpiration(src SourceImage, existing *metav1.Time) *metav1.Time {
@@ -230,11 +220,6 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 		}
 		return cmp.Compare(a.Version, b.Version)
 	})
-	if iu.Filter != nil {
-		before := len(sourceImages)
-		sourceImages = iu.Filter.Filter(sourceImages)
-		LogFilterStep(iu.Log, "garbage-collection", before, len(sourceImages), "image", iu.ImageName)
-	}
 	return sourceImages, nil
 }
 
