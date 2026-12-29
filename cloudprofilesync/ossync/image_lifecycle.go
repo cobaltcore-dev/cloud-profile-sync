@@ -136,8 +136,8 @@ func (il *ImageLifecycle) FilterByStabilization(images []SourceImage) []SourceIm
 
 // FilterByBlocklist removes versions that are blocked or do not match the
 // allowlist. A version that is excluded but still referenced by a Shoot is not
-// dropped: it is kept with Classification force-set to Deprecated and
-// ExpirationDate set to Now, so Gardener force-migrates the referencing Shoots
+// dropped: it is kept and marked ForceExpire, so that Classify deprecates it with
+// an expiration date of Now and Gardener force-migrates the referencing Shoots
 // at their next maintenance window. Excluded-and-unreferenced versions are
 // removed entirely.
 func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage {
@@ -158,7 +158,8 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		}
 		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
 			"image", il.ImageName, "version", img.effectiveVersion())
-		kept = append(kept, il.deprecatedImage(img))
+		img.ForceExpire = true
+		kept = append(kept, img)
 		forceDeprecated++
 	}
 	LogFilterStep(il.Log, "blocklist-allowlist", len(images), len(kept), "image", il.ImageName,
@@ -169,6 +170,164 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 			"image", il.ImageName)
 	}
 	return kept
+}
+
+// versionGroup collects the source images that share one effective version (for
+// example the OCI tags of several flavors of the same CleanVersion). They are
+// classified together, because Apply writes one CloudProfile entry per version.
+type versionGroup struct {
+	version semver.Version
+	// parsed is false when the version is not valid semver; such a group is never
+	// superseded.
+	parsed bool
+	// publishedAt is the earliest publish time among the group's images.
+	publishedAt time.Time
+	referenced  bool
+}
+
+// Classify assigns the lifecycle state of every version and removes the versions
+// that have run out. It is pure: the result depends only on the images and on the
+// lifecycle's Config, Referenced and Now, and the input is not modified.
+//
+// The expiration date of a version is
+//
+//	publishedAt + stabilizationPeriod + maxSupportedAge
+//
+// where publishedAt is the earliest publish time among the images of that version.
+// It does not depend on when a version was first seen, so it is the same on every
+// reconcile. Versions are grouped by semantic major (for GardenLinux the major is
+// date based, e.g. 1877, 2150, 2262). Within a major, only the latest version
+// (highest minor, then highest patch) is active; every older one is superseded.
+//
+//   - expired and not referenced by a Shoot: removed from the result;
+//   - expired and referenced: Deprecated, with the (past) expiration date, which
+//     makes Gardener treat it as expired. ClassificationExpired itself is rejected
+//     by Gardener unless the VersionClassificationLifecycle feature gate is on.
+//     The image is marked ForceExpire, so an earlier date already in the
+//     CloudProfile is kept, like for a blocked version;
+//   - superseded: Deprecated, with the expiration date;
+//   - otherwise: Supported, with the expiration date.
+//
+// Images marked ForceExpire by FilterByBlocklist (excluded, but still used by a
+// Shoot) are Deprecated with an expiration date of Now. They do not take part in
+// the choice of the active version, so blocking the newest one does not demote
+// the next one.
+func (il *ImageLifecycle) Classify(images []SourceImage) []SourceImage {
+	maxAge := v1alpha1.DefaultMaxSupportedAge
+	var stabilization time.Duration
+	if c := il.classificationConfig(); c != nil {
+		if c.MaxSupportedAge != nil && c.MaxSupportedAge.Duration > 0 {
+			maxAge = c.MaxSupportedAge.Duration
+		}
+		if c.StabilizationPeriod != nil && c.StabilizationPeriod.Duration > 0 {
+			stabilization = c.StabilizationPeriod.Duration
+		}
+	}
+
+	groups := buildVersionGroups(images, il)
+	activeVersions := activeForEachMajor(groups)
+
+	classified := make([]SourceImage, 0, len(images))
+	var supported, deprecated, expiredKept, pruned int
+	for _, img := range images {
+		if img.ForceExpire {
+			// Excluded by the blocklist/allowlist, but still used by a Shoot: expire
+			// it now so Gardener migrates the Shoots at their next maintenance window.
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+			img.ExpirationDate = &metav1.Time{Time: il.Now}
+			classified = append(classified, img)
+			continue
+		}
+		g := groups[img.effectiveVersion()]
+		if g.publishedAt.IsZero() {
+			// Fetch rejects undated images, so this only guards against a caller
+			// that skipped it. Without a publish time there is no expiry to compute.
+			il.Log.Info("not classifying version without a publish time", "image", il.ImageName, "version", img.effectiveVersion())
+			supported++
+			img.Classification = new(gardenerv1beta1.ClassificationSupported)
+			classified = append(classified, img)
+			continue
+		}
+
+		expiry := g.publishedAt.Add(stabilization + maxAge)
+		expired := !il.Now.Before(expiry)
+		superseded := g.parsed && g.version.LT(activeVersions[g.version.Major])
+
+		switch {
+		case expired && !g.referenced:
+			pruned++
+			continue
+		case expired:
+			expiredKept++
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+			img.ForceExpire = true
+		case superseded:
+			deprecated++
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+		default:
+			supported++
+			img.Classification = new(gardenerv1beta1.ClassificationSupported)
+		}
+		img.ExpirationDate = &metav1.Time{Time: expiry}
+		classified = append(classified, img)
+	}
+
+	LogFilterStep(il.Log, "classification", len(images), len(classified), "image", il.ImageName,
+		"maxSupportedAge", maxAge.String(), "stabilizationPeriod", stabilization.String(),
+		"supported", supported, "deprecated", deprecated, "expiredKeptBecauseReferenced", expiredKept)
+	return classified
+}
+
+func buildVersionGroups(images []SourceImage, il *ImageLifecycle) map[string]*versionGroup {
+	groups := make(map[string]*versionGroup)
+	for _, img := range images {
+		if img.ForceExpire {
+			continue
+		}
+		key := img.effectiveVersion()
+		g, ok := groups[key]
+		if !ok {
+			g = &versionGroup{}
+			g.version, g.parsed = parseVersion(key)
+			groups[key] = g
+		}
+		if !img.PublishedAt.IsZero() && (g.publishedAt.IsZero() || img.PublishedAt.Before(g.publishedAt)) {
+			g.publishedAt = img.PublishedAt
+		}
+		g.referenced = g.referenced || il.isReferenced(img)
+	}
+
+	return groups
+}
+
+// The active version of each major is the latest one. Versions that only
+// differ in build metadata compare equal and are all active.
+func activeForEachMajor(groups map[string]*versionGroup) map[uint64]semver.Version {
+	active := make(map[uint64]semver.Version)
+	for _, g := range groups {
+		if !g.parsed {
+			continue
+		}
+		if cur, ok := active[g.version.Major]; !ok || g.version.GT(cur) {
+			active[g.version.Major] = g.version
+		}
+	}
+
+	return active
+}
+
+func (il *ImageLifecycle) classificationConfig() *v1alpha1.ClassificationConfig {
+	if il.Config == nil {
+		return nil
+	}
+	return il.Config.Classification
+}
+
+// parseVersion parses a version tolerantly (e.g. "1921.0"); ok is false when it
+// is not valid semver.
+func parseVersion(version string) (semver.Version, bool) {
+	v, err := semver.ParseTolerant(version)
+	return v, err == nil
 }
 
 // TagFilter returns a TagFilter that applies the blocklist / allowlist to raw
@@ -240,13 +399,6 @@ func (il *ImageLifecycle) versionReferenced(version string) bool {
 // by a Shoot.
 func (il *ImageLifecycle) isReferenced(img SourceImage) bool {
 	return il.versionReferenced(img.Version) || (img.CleanVersion != "" && il.versionReferenced(img.CleanVersion))
-}
-
-func (il *ImageLifecycle) deprecatedImage(img SourceImage) SourceImage {
-	img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
-	img.ExpirationDate = &metav1.Time{Time: il.Now}
-	img.ForceExpire = true
-	return img
 }
 
 // isIncluded reports whether an image is admitted: it is not blocked and, when

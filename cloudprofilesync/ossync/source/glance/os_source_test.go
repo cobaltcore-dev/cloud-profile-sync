@@ -195,12 +195,13 @@ func TestPreferImageDeterministic(t *testing.T) {
 	}
 }
 
-// The oldest version is marked deprecated and gets an expiration date stamped;
-// newer (supported) versions have none.
-func TestGetVersionsStampsExpirationOnDeprecated(t *testing.T) {
+// The source only reports what exists: lifecycle classification and expiry are
+// decided later by ossync.ImageLifecycle.Classify, from PublishedAt.
+func TestGetVersionsDoesNotClassify(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	imgs := []images.Image{
-		{ID: "old-uuid", Name: "gardenlinux-openstack-gardener_prod-amd64-2150.8.0-40f62d58"},
-		{ID: "new-uuid", Name: "gardenlinux-openstack-gardener_prod-amd64-2151.0.0-50f62d58"},
+		{ID: "old-uuid", Name: "gardenlinux-openstack-gardener_prod-amd64-2150.8.0-40f62d58", CreatedAt: created},
+		{ID: "new-uuid", Name: "gardenlinux-openstack-gardener_prod-amd64-2151.0.0-50f62d58", CreatedAt: created.Add(time.Hour)},
 	}
 	g := newTestGlance(t, GlanceParams{Regions: []string{testRegion}}, map[string][]images.Image{testRegion: imgs})
 
@@ -211,13 +212,14 @@ func TestGetVersionsStampsExpirationOnDeprecated(t *testing.T) {
 	if len(versions) != 2 {
 		t.Fatalf("got %d versions, want 2: %+v", len(versions), versions)
 	}
-	// versions is sorted newest-first, so the last entry is the deprecated one.
-	newest, oldest := versions[0], versions[len(versions)-1]
-	if oldest.ExpirationDate == nil {
-		t.Error("deprecated version should have an expiration date stamped")
+	for _, v := range versions {
+		if v.Classification != nil || v.ExpirationDate != nil || v.ForceExpire {
+			t.Errorf("version %s must not be classified by the source, got classification=%v expirationDate=%v", v.Version, v.Classification, v.ExpirationDate)
+		}
 	}
-	if newest.ExpirationDate != nil {
-		t.Errorf("supported version should not have an expiration date, got %v", newest.ExpirationDate)
+	// versions is sorted newest-first.
+	if !versions[0].PublishedAt.Equal(created.Add(time.Hour)) || !versions[1].PublishedAt.Equal(created) {
+		t.Errorf("PublishedAt should be the image creation time, got %v and %v", versions[0].PublishedAt, versions[1].PublishedAt)
 	}
 }
 

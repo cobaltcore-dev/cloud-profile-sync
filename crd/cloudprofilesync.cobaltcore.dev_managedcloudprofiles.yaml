@@ -752,6 +752,20 @@ spec:
                           description: Classification tunes how source versions are
                             staged and classified.
                           properties:
+                            maxSupportedAge:
+                              description: |-
+                                MaxSupportedAge is how long a version stays usable after it entered the
+                                CloudProfile. The expirationDate of every version is
+                                publishTime + stabilizationPeriod + maxSupportedAge, so it is the same on
+                                every reconcile. Once it has passed, the version is removed from the
+                                CloudProfile unless a Shoot still references it; a referenced version is kept
+                                as deprecated with that (past) date, so Gardener treats it as expired and
+                                force-migrates the Shoots at their next maintenance window.
+                                Unset defaults to 4320h (6 months).
+                              type: string
+                              x-kubernetes-validations:
+                              - message: maxSupportedAge must be positive
+                                rule: duration(self) > duration('0s')
                             stabilizationPeriod:
                               description: |-
                                 StabilizationPeriod is the minimum time a version must have existed in the

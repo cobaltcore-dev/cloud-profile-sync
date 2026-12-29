@@ -31,10 +31,11 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	// Shoots are needed to compute protected / referenced versions: for garbage
 	// collection, for deprecating excluded-but-referenced versions via the
-	// per-image blocklist/allowlist config, and for exempting referenced versions
-	// from the stabilization period.
+	// per-image blocklist/allowlist config, for exempting referenced versions
+	// from the stabilization period, and for keeping expired versions that a Shoot
+	// still uses. The classification of machine images always needs them.
 	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
-	needShootsForConfig := !mcp.Spec.MachineImagesPaused && needShootsToAnyImageUpdate(mcp.Spec.MachineImageUpdates)
+	needShootsForConfig := !mcp.Spec.MachineImagesPaused && len(mcp.Spec.MachineImageUpdates) > 0
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
 	needShoots := needShootsForGC || needShootsForConfig || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
@@ -47,8 +48,8 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	var imgs []gardenerv1beta1.MachineImage
 	var providerConfig *runtime.RawExtension
-	// Versions whose expiration date was enforced by the blocklist/allowlist
-	// (keyed by expirationDateKey); see carryExpirationDates.
+	// Versions the blocklist/allowlist force-deprecated (keyed by
+	// expirationDateKey); see carryExpirationDates.
 	forcedExpirations := make(map[string]struct{})
 	if !mcp.Spec.MachineImagesPaused {
 		imgs = base.MachineImages
@@ -151,7 +152,7 @@ func copyStaticSpecFields(dst *gardenerv1beta1.CloudProfileSpec, src *v1alpha1.C
 }
 
 // deepCopyMachineImages returns a deep copy of the given machine images so
-// in-place edits (e.g. carrying expiration dates) never mutate the shared
+// in-place edits never mutate the shared
 // pre-fetched slice across CreateOrPatch retries.
 func deepCopyMachineImages(images []gardenerv1beta1.MachineImage) []gardenerv1beta1.MachineImage {
 	if images == nil {
@@ -241,6 +242,7 @@ func (r *Reconciler) prepareMachineImageUpdate(
 
 	sourceImages = lifecycle.FilterByStabilization(sourceImages)
 	sourceImages = lifecycle.FilterByBlocklist(sourceImages)
+	sourceImages = lifecycle.Classify(sourceImages)
 	forced := forcedExpirationKeys(update.ImageName, sourceImages)
 
 	images, providerConfig, err := updater.Apply(mcp.Spec.CloudProfile.MachineCapabilities, baseImages, baseProviderConfig, sourceImages)
@@ -258,8 +260,8 @@ func (r *Reconciler) prepareMachineImageUpdate(
 }
 
 // forcedExpirationKeys returns the expirationDateKeys of all versions the
-// lifecycle force-expired. Both the registry tag and the clean semantic version
-// are included, since both end up as entries in the CloudProfile.
+// lifecycle force-expired (blocked, or expired but still used by a Shoot). Both the registry tag and the clean
+// semantic version are included, since both end up as entries in the CloudProfile.
 func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[string]struct{} {
 	keys := make(map[string]struct{})
 	for _, img := range images {
@@ -272,22 +274,6 @@ func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[str
 		}
 	}
 	return keys
-}
-
-func needShootsToAnyImageUpdate(updates []v1alpha1.MachineImageUpdate) bool {
-	for _, update := range updates {
-		c := update.Config
-		if c == nil {
-			continue
-		}
-		if len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0 {
-			return true
-		}
-		if c.Classification != nil && c.Classification.StabilizationPeriod != nil {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *Reconciler) prepareKubernetesUpdate(ctx context.Context, log logr.Logger, cfg v1alpha1.KubernetesVersionUpdateConfig, shoots *gardenerv1beta1.ShootList) ([]gardenerv1beta1.ExpirableVersion, error) {
@@ -336,19 +322,16 @@ func carryExpirationDates(existing, next []gardenerv1beta1.MachineImage, forced 
 		img := &next[i]
 		for j := range img.Versions {
 			v := &img.Versions[j]
-			isDeprecated := v.Classification != nil && *v.Classification == gardenerv1beta1.ClassificationDeprecated //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			if !isDeprecated {
-				continue
-			}
 			key := expirationDateKey(img.Name, v.Version)
-			exp, ok := stored[key]
-			if !ok {
+			if _, isForced := forced[key]; !isForced {
 				continue
 			}
-			if _, isForced := forced[key]; isForced {
-				exp = ossync.EarliestTime(exp, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			if v.Classification == nil || *v.Classification != gardenerv1beta1.ClassificationDeprecated { //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+				continue
 			}
-			v.ExpirationDate = exp //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			if exp, ok := stored[key]; ok {
+				v.ExpirationDate = ossync.EarliestTime(exp, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			}
 		}
 	}
 }

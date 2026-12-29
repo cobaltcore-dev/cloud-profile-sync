@@ -4,6 +4,8 @@
 package v1alpha1
 
 import (
+	"time"
+
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -141,7 +143,8 @@ type MachineImageUpdate struct {
 }
 
 // MachineImageConfig controls which source versions are admitted into the
-// CloudProfile for a single machine image update.
+// CloudProfile for a single machine image update, and how the admitted
+// versions are classified (see ClassificationConfig).
 //
 // A version is excluded when it appears in BlockedVersions, or when
 // AllowedVersionPatterns is non-empty and the version matches none of the
@@ -201,7 +204,23 @@ type ClassificationConfig struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
 	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
+
+	// MaxSupportedAge is how long a version stays usable after it entered the
+	// CloudProfile. The expirationDate of every version is
+	// publishTime + stabilizationPeriod + maxSupportedAge, so it is the same on
+	// every reconcile. Once it has passed, the version is removed from the
+	// CloudProfile unless a Shoot still references it; a referenced version is kept
+	// as deprecated with that (past) date, so Gardener treats it as expired and
+	// force-migrates the Shoots at their next maintenance window.
+	// Unset defaults to 4320h (6 months).
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="maxSupportedAge must be positive"
+	MaxSupportedAge *metav1.Duration `json:"maxSupportedAge,omitempty"`
 }
+
+// DefaultMaxSupportedAge is the MaxSupportedAge used when none is configured
+// (6 months).
+const DefaultMaxSupportedAge = 4320 * time.Hour
 
 // ImageFilter defines admission criteria for source images.
 type ImageFilter struct {

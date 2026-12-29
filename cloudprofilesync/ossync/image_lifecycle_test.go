@@ -259,19 +259,15 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 	})
 
 	Describe("versions referenced by a Shoot", func() {
-		deprecated := gardenerv1beta1.ClassificationDeprecated
-		supported := gardenerv1beta1.ClassificationSupported
-
-		It("force-deprecates a blocked, referenced version and logs it", func() {
+		It("marks a blocked, referenced version ForceExpire and logs it", func() {
 			lc, logs := newLifecycle(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.9.0"}}, "2150.9.0")
 			got := lc.FilterByBlocklist([]ossync.SourceImage{
-				{Version: "2150.9.0", Classification: &supported},
+				{Version: "2150.9.0"},
 				{Version: "2150.1.0"},
 			})
 			Expect(versionsOf(got)).To(Equal([]string{"2150.9.0", "2150.1.0"}))
-			Expect(got[0].Classification).To(HaveValue(Equal(deprecated)))
-			Expect(got[0].ExpirationDate).NotTo(BeNil())
-			Expect(got[0].ExpirationDate.Time).To(Equal(now))
+			Expect(got[0].Classification).To(BeNil(), "the lifecycle is decided by Classify")
+			Expect(got[0].ExpirationDate).To(BeNil())
 			Expect(got[1].Classification).To(BeNil(), "untouched versions must not be modified")
 			Expect(got[1].ExpirationDate).To(BeNil())
 			Expect(got[0].ForceExpire).To(BeTrue())
@@ -280,34 +276,33 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 			Expect(logs()).To(ContainSubstring("2150.9.0"))
 		})
 
-		It("force-deprecates a referenced version rejected by the allowlist", func() {
+		It("marks a referenced version rejected by the allowlist ForceExpire", func() {
 			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.*"}}, "1877.0.0")
 			got := lc.FilterByBlocklist([]ossync.SourceImage{{Version: "1877.0.0"}, {Version: "1800.0.0"}, {Version: "2150.1.0"}})
 			Expect(versionsOf(got)).To(Equal([]string{"1877.0.0", "2150.1.0"}))
-			Expect(got[0].Classification).To(HaveValue(Equal(deprecated)))
-			Expect(got[0].ExpirationDate.Time).To(Equal(now))
+			Expect(got[0].ForceExpire).To(BeTrue())
+			Expect(got[1].ForceExpire).To(BeFalse())
 		})
 
 		It("matches the reference against the clean version", func() {
 			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.9.0"}}, "2150.9.0")
 			got := lc.FilterByBlocklist([]ossync.SourceImage{{Version: "2150.9.0-amd64", CleanVersion: "2150.9.0"}})
 			Expect(got).To(HaveLen(1))
-			Expect(got[0].Classification).To(HaveValue(Equal(deprecated)))
+			Expect(got[0].ForceExpire).To(BeTrue())
 		})
 
-		It("does not deprecate allowed versions that are referenced", func() {
+		It("does not mark allowed versions that are referenced", func() {
 			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.9.0"}}, "2150.1.0")
 			got := lc.FilterByBlocklist([]ossync.SourceImage{{Version: "2150.1.0"}})
 			Expect(got).To(HaveLen(1))
-			Expect(got[0].Classification).To(BeNil())
+			Expect(got[0].ForceExpire).To(BeFalse())
 		})
 
 		It("does not mutate the input slice", func() {
 			lc, _ := newLifecycle(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"2150.9.0"}}, "2150.9.0")
 			in := []ossync.SourceImage{{Version: "2150.9.0"}}
 			lc.FilterByBlocklist(in)
-			Expect(in[0].Classification).To(BeNil())
-			Expect(in[0].ExpirationDate).To(BeNil())
+			Expect(in[0].ForceExpire).To(BeFalse())
 		})
 	})
 
@@ -483,5 +478,206 @@ var _ = Describe("ImageLifecycle.FilterByStabilization", func() {
 			Expect(lc.FilterByStabilization(nil)).To(BeEmpty())
 			Expect(logs()).To(ContainSubstring(`"before"=0 "after"=0 "removed"=0`))
 		})
+	})
+})
+
+var _ = Describe("ImageLifecycle.Classify", func() {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	const (
+		day         = 24 * time.Hour
+		defaultMax  = 180 * day // 4320h
+		customMax   = 90 * day
+		stabilizing = 14 * day
+	)
+	deprecated := gardenerv1beta1.ClassificationDeprecated
+	supported := gardenerv1beta1.ClassificationSupported
+
+	// ago returns a publish time d before now.
+	ago := func(d time.Duration) time.Time { return now.Add(-d) }
+
+	// img is a dated source image whose version is also its clean version.
+	img := func(version string, publishedAgo time.Duration) ossync.SourceImage {
+		return ossync.SourceImage{Version: version, PublishedAt: ago(publishedAgo)}
+	}
+
+	newLifecycle := func(cfg *v1alpha1.ClassificationConfig, referenced ...string) *ossync.ImageLifecycle {
+		ref := make(map[string]struct{}, len(referenced))
+		for _, r := range referenced {
+			ref[r] = struct{}{}
+		}
+		lc := &ossync.ImageLifecycle{ImageName: "test", Referenced: ref, Now: now}
+		if cfg != nil {
+			lc.Config = &v1alpha1.MachineImageConfig{Classification: cfg}
+		}
+		return lc
+	}
+
+	byVersion := func(images []ossync.SourceImage) map[string]ossync.SourceImage {
+		out := make(map[string]ossync.SourceImage, len(images))
+		for _, i := range images {
+			out[i.Version] = i
+		}
+		return out
+	}
+
+	It("marks the newest minor of a major supported, with expiry = publishedAt + default 6 months", func() {
+		got := newLifecycle(nil).Classify([]ossync.SourceImage{img("2150.1.0", 10*day)})
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].Classification).To(HaveValue(Equal(supported)))
+		Expect(got[0].ExpirationDate).NotTo(BeNil())
+		Expect(got[0].ExpirationDate.Time).To(Equal(ago(10 * day).Add(defaultMax)))
+	})
+
+	It("deprecates every version older than the latest of a major, but keeps their expiry anchored to publishedAt", func() {
+		got := byVersion(newLifecycle(nil).Classify([]ossync.SourceImage{
+			img("2150.1.0", 60*day),
+			img("2150.2.0", 30*day),
+			img("2150.3.0", 5*day),
+		}))
+		Expect(got["2150.1.0"].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got["2150.2.0"].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got["2150.3.0"].Classification).To(HaveValue(Equal(supported)))
+		Expect(got["2150.1.0"].ExpirationDate.Time).To(Equal(ago(60 * day).Add(defaultMax)))
+		Expect(got["2150.2.0"].ExpirationDate.Time).To(Equal(ago(30 * day).Add(defaultMax)))
+	})
+
+	It("keeps only the latest patch of the highest minor active", func() {
+		got := byVersion(newLifecycle(nil).Classify([]ossync.SourceImage{
+			img("2150.2.0", 30*day), img("2150.2.1", 5*day), img("2150.1.0", 60*day),
+		}))
+		Expect(got["2150.2.1"].Classification).To(HaveValue(Equal(supported)))
+		Expect(got["2150.2.0"].Classification).To(HaveValue(Equal(deprecated)), "an older patch is superseded")
+		Expect(got["2150.1.0"].Classification).To(HaveValue(Equal(deprecated)))
+	})
+
+	It("picks the active minor per major independently", func() {
+		got := byVersion(newLifecycle(nil).Classify([]ossync.SourceImage{
+			img("1877.5.0", 90*day), img("1877.6.0", 80*day), img("2150.1.0", 20*day), img("2262.0.0", 3*day),
+		}))
+		Expect(got["1877.5.0"].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got["1877.6.0"].Classification).To(HaveValue(Equal(supported)))
+		Expect(got["2150.1.0"].Classification).To(HaveValue(Equal(supported)), "a lower major is not superseded by a higher one")
+		Expect(got["2262.0.0"].Classification).To(HaveValue(Equal(supported)))
+	})
+
+	It("removes an expired version that no Shoot references", func() {
+		got := byVersion(newLifecycle(nil).Classify([]ossync.SourceImage{
+			img("2150.1.0", defaultMax+day), img("2150.2.0", 5*day),
+		}))
+		Expect(got).NotTo(HaveKey("2150.1.0"))
+		Expect(got).To(HaveKey("2150.2.0"))
+	})
+
+	It("keeps an expired version a Shoot references as deprecated with the past expiry, never as expired", func() {
+		got := byVersion(newLifecycle(nil, "2150.1.0").Classify([]ossync.SourceImage{
+			img("2150.1.0", defaultMax+day), img("2150.2.0", 5*day),
+		}))
+		Expect(got).To(HaveKey("2150.1.0"))
+		Expect(got["2150.1.0"].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got["2150.1.0"].ExpirationDate.Time).To(Equal(ago(defaultMax + day).Add(defaultMax)))
+		Expect(got["2150.1.0"].ExpirationDate.Time).To(BeTemporally("<", now))
+		Expect(got["2150.1.0"].ForceExpire).To(BeTrue(), "an expired version a Shoot uses is force-expired")
+		Expect(got["2150.2.0"].ForceExpire).To(BeFalse())
+	})
+
+	It("expires an expired newest minor that is the only version", func() {
+		// Expired takes priority over the active/superseded split.
+		got := newLifecycle(nil, "2150.1.0").Classify([]ossync.SourceImage{img("2150.1.0", defaultMax+day)})
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got[0].ExpirationDate.Time).To(BeTemporally("<", now))
+	})
+
+	It("expires a version exactly at its expiry time", func() {
+		got := newLifecycle(nil).Classify([]ossync.SourceImage{img("2150.1.0", defaultMax)})
+		Expect(got).To(BeEmpty())
+	})
+
+	It("honors a custom maxSupportedAge", func() {
+		lc := newLifecycle(&v1alpha1.ClassificationConfig{MaxSupportedAge: &metav1.Duration{Duration: customMax}})
+		got := byVersion(lc.Classify([]ossync.SourceImage{img("2150.1.0", customMax+day), img("2150.2.0", 10*day)}))
+		Expect(got).NotTo(HaveKey("2150.1.0"))
+		Expect(got["2150.2.0"].ExpirationDate.Time).To(Equal(ago(10 * day).Add(customMax)))
+	})
+
+	It("adds the stabilization period to the expiry", func() {
+		lc := newLifecycle(&v1alpha1.ClassificationConfig{
+			StabilizationPeriod: &metav1.Duration{Duration: stabilizing},
+			MaxSupportedAge:     &metav1.Duration{Duration: customMax},
+		})
+		got := lc.Classify([]ossync.SourceImage{img("2150.1.0", 20*day)})
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].ExpirationDate.Time).To(Equal(ago(20 * day).Add(stabilizing + customMax)))
+	})
+
+	It("falls back to the default for a non-positive maxSupportedAge", func() {
+		lc := newLifecycle(&v1alpha1.ClassificationConfig{MaxSupportedAge: &metav1.Duration{}})
+		got := lc.Classify([]ossync.SourceImage{img("2150.1.0", 10*day)})
+		Expect(got[0].ExpirationDate.Time).To(Equal(ago(10 * day).Add(defaultMax)))
+	})
+
+	It("classifies the tags of one clean version together, anchored to the earliest publish time", func() {
+		older := ossync.SourceImage{Version: "2150.1.0-amd64", CleanVersion: "2150.1.0", PublishedAt: ago(defaultMax + day)}
+		newer := ossync.SourceImage{Version: "2150.1.0-arm64", CleanVersion: "2150.1.0", PublishedAt: ago(day)}
+		Expect(newLifecycle(nil).Classify([]ossync.SourceImage{older, newer})).To(BeEmpty(),
+			"the earliest flavor decides, so both tags are removed together")
+
+		got := newLifecycle(nil, "2150.1.0").Classify([]ossync.SourceImage{older, newer})
+		Expect(got).To(HaveLen(2))
+		Expect(got[0].ExpirationDate).To(Equal(got[1].ExpirationDate))
+		Expect(got[0].Classification).To(Equal(got[1].Classification))
+	})
+
+	It("deprecates ForceExpire images with an expiry of now and ignores them when choosing the active version", func() {
+		blocked := img("2150.9.0", day)
+		blocked.ForceExpire = true
+
+		got := newLifecycle(nil).Classify([]ossync.SourceImage{blocked, img("2150.1.0", 20*day)})
+		Expect(got).To(HaveLen(2))
+		Expect(got[0].Classification).To(HaveValue(Equal(deprecated)))
+		Expect(got[0].ExpirationDate.Time).To(Equal(now), "a blocked version is force-migrated now, not at its computed expiry")
+		Expect(got[0].ForceExpire).To(BeTrue())
+		Expect(blocked.Classification).To(BeNil(), "the input is not modified")
+		Expect(got[1].Classification).To(HaveValue(Equal(supported)), "the blocked 2150.9 must not demote 2150.1")
+	})
+
+	It("never emits the expired classification", func() {
+		images := []ossync.SourceImage{
+			img("1877.0.0", 3*defaultMax), img("1877.1.0", defaultMax+day), img("2150.1.0", 30*day), img("2150.2.0", day),
+		}
+		for _, i := range newLifecycle(nil, "1877.0.0", "1877.1.0").Classify(images) {
+			Expect(i.Classification).To(Or(HaveValue(Equal(supported)), HaveValue(Equal(deprecated))))
+		}
+	})
+
+	It("is deterministic and does not modify its input", func() {
+		input := []ossync.SourceImage{img("2150.1.0", 60*day), img("2150.2.0", 5*day)}
+		lc := newLifecycle(nil)
+		first := lc.Classify(input)
+		Expect(lc.Classify(input)).To(Equal(first))
+		Expect(input[0].Classification).To(BeNil())
+		Expect(input[0].ExpirationDate).To(BeNil())
+	})
+
+	It("preserves the input order", func() {
+		got := newLifecycle(nil).Classify([]ossync.SourceImage{img("2150.2.0", 5*day), img("1877.0.0", 20*day), img("2150.1.0", 60*day)})
+		Expect([]string{got[0].Version, got[1].Version, got[2].Version}).To(Equal([]string{"2150.2.0", "1877.0.0", "2150.1.0"}))
+	})
+
+	It("does not classify or prune a version that has no publish time", func() {
+		got := newLifecycle(nil).Classify([]ossync.SourceImage{{Version: "2150.1.0"}})
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].Classification).To(HaveValue(Equal(supported)))
+		Expect(got[0].ExpirationDate).To(BeNil())
+	})
+
+	It("logs a classification step", func() {
+		var logs strings.Builder
+		lc := newLifecycle(nil)
+		lc.Log = funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{})
+		lc.Classify([]ossync.SourceImage{img("2150.1.0", defaultMax+day), img("2150.2.0", 60*day), img("2150.3.0", day)})
+		Expect(logs.String()).To(ContainSubstring(`"step"="classification"`))
+		Expect(logs.String()).To(ContainSubstring(`"removed"=1`))
+		Expect(logs.String()).To(ContainSubstring(`"deprecated"=1`))
 	})
 })
