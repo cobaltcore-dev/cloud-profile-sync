@@ -15,14 +15,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// change is one difference between the CloudProfile before and after a
-// reconcile: a log message and its key/value pairs.
+// change is one logged difference between the CloudProfile before and after.
 type change struct {
 	message string
 	kv      []any
 }
 
-// logChanges writes every change at Info level and returns how many there were.
+// logChanges logs every change and returns their number.
 func logChanges(log logr.Logger, changes []change) int {
 	for _, c := range changes {
 		log.Info(c.message, c.kv...)
@@ -30,17 +29,14 @@ func logChanges(log logr.Logger, changes []change) int {
 	return len(changes)
 }
 
-// field is one compared property of a version, rendered for the log.
+// field is one compared, rendered property of a version.
 type field struct {
 	name  string
 	value string
 }
 
-// diffMachineImages returns what differs between the machine images of the
-// CloudProfile before and after the reconcile: versions that were added, removed
-// or changed (classification, expiration date, architectures, in-place updates,
-// capability flavors, ...), and a changed update strategy. The result follows the
-// order of after, then the removed versions in the order of before.
+// diffMachineImages returns the added, removed and changed versions and update
+// strategies, in the order of after, then the removed ones.
 func diffMachineImages(before, after []gardenerv1beta1.MachineImage) []change {
 	var changes []change
 	beforeByName := make(map[string]gardenerv1beta1.MachineImage, len(before))
@@ -92,8 +88,8 @@ func diffMachineImages(before, after []gardenerv1beta1.MachineImage) []change {
 	return changes
 }
 
-// diffKubernetesVersions returns the added, removed and changed Kubernetes
-// versions of the CloudProfile, in the order of after, then the removed ones.
+// diffKubernetesVersions returns the added, removed and changed versions, in the
+// order of after, then the removed ones.
 func diffKubernetesVersions(before, after []gardenerv1beta1.ExpirableVersion) []change {
 	var changes []change
 	oldByVersion := make(map[string]gardenerv1beta1.ExpirableVersion, len(before))
@@ -149,7 +145,7 @@ func machineImageFields(v gardenerv1beta1.MachineImageVersion) []field {
 	)
 }
 
-// flavorsString renders the flavors in a stable, compact form.
+// flavorsString renders the flavors in a stable form.
 func flavorsString(flavors []gardenerv1beta1.MachineImageFlavor) string {
 	if len(flavors) == 0 {
 		return "none"

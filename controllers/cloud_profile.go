@@ -29,11 +29,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	base := &mcp.Spec.CloudProfile
 
-	// Shoots are needed to compute referenced versions: for deprecating
-	// excluded-but-referenced versions via the per-image blocklist/allowlist
-	// config, for exempting referenced versions from the stabilization period, and
-	// for keeping expired versions that a Shoot still uses. The classification of
-	// machine images always needs them.
+	// Shoots tell which versions are in use.
 	needShootsForImages := !mcp.Spec.MachineImagesPaused && len(mcp.Spec.MachineImageUpdates) > 0
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
 	needShoots := needShootsForImages || needShootsForK8s
@@ -47,8 +43,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	var imgs []gardenerv1beta1.MachineImage
 	var providerConfig *runtime.RawExtension
-	// Versions the blocklist/allowlist force-deprecated (keyed by
-	// expirationDateKey); see carryExpirationDates.
+	// Force-expired versions (expirationDateKey), see carryExpirationDates.
 	forcedExpirations := make(map[string]struct{})
 	if !mcp.Spec.MachineImagesPaused {
 		imgs = base.MachineImages
@@ -80,9 +75,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 		versions = v
 	}
 
-	// The machine images and Kubernetes versions of the CloudProfile before and
-	// after the reconcile, for logging what changed. The closure replaces these
-	// slices, it does not modify them, so no copy is needed.
+	// Before and after the reconcile, for the change log.
 	var imagesBefore, imagesAfter []gardenerv1beta1.MachineImage
 	var k8sBefore, k8sAfter []gardenerv1beta1.ExpirableVersion
 	op, err := controllerutil.CreateOrPatch(ctx, r.Client, &cloudProfile, func() error {
@@ -261,9 +254,8 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	return images, providerConfig, forced, nil
 }
 
-// forcedExpirationKeys returns the expirationDateKeys of all versions the
-// lifecycle force-expired (blocked, or expired but still used by a Shoot). Both the registry tag and the clean
-// semantic version are included, since both end up as entries in the CloudProfile.
+// forcedExpirationKeys returns the keys of the force-expired versions (tag and
+// clean version).
 func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[string]struct{} {
 	keys := make(map[string]struct{})
 	for _, img := range images {
@@ -311,6 +303,7 @@ func (r *Reconciler) prepareKubernetesUpdate(ctx context.Context, log logr.Logge
 	return versions, nil
 }
 
+// carryExpirationDates keeps the earlier live date of force-expired versions.
 func carryExpirationDates(existing, next []gardenerv1beta1.MachineImage, forced map[string]struct{}) {
 	stored := make(map[string]*metav1.Time)
 	for _, img := range existing {

@@ -139,15 +139,9 @@ type MachineImageUpdate struct {
 }
 
 // MachineImageConfig controls which source versions are admitted into the
-// CloudProfile for a single machine image update, and how the admitted
-// versions are classified (see ClassificationConfig).
-//
-// A version is excluded when it appears in BlockedVersions, or when
-// AllowedVersionPatterns is non-empty and the version matches none of the
-// patterns. An excluded version that is still referenced by a Shoot is kept but
-// force-set to Deprecated with expirationDate=now (so Gardener force-migrates
-// the Shoots at their next maintenance window); an excluded version that is not
-// referenced is removed entirely.
+// CloudProfile and how they are classified. An excluded version (blocked, or not
+// allowed) is removed, or kept as Deprecated with expirationDate=now if a Shoot
+// still uses it.
 type MachineImageConfig struct {
 	// BlockedVersions lists exact semantic versions excluded from the CloudProfile
 	// (e.g. "2150.10.0"). Matching is exact against both the full registry tag
@@ -201,21 +195,16 @@ type ClassificationConfig struct {
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
 	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
 
-	// MaxSupportedAge is how long a version stays usable after it entered the
-	// CloudProfile. The expirationDate of every version is
-	// publishTime + stabilizationPeriod + maxSupportedAge, so it is the same on
-	// every reconcile. Once it has passed, the version is removed from the
-	// CloudProfile unless a Shoot still references it; a referenced version is kept
-	// as deprecated with that (past) date, so Gardener treats it as expired and
-	// force-migrates the Shoots at their next maintenance window.
-	// Unset defaults to 4320h (6 months).
+	// MaxSupportedAge is how long a version stays usable:
+	// expirationDate = publishTime + stabilizationPeriod + maxSupportedAge.
+	// An expired version is removed, unless a Shoot still uses it (it is then kept
+	// as deprecated). Unset defaults to 4320h (6 months).
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="maxSupportedAge must be positive"
 	MaxSupportedAge *metav1.Duration `json:"maxSupportedAge,omitempty"`
 }
 
-// DefaultMaxSupportedAge is the MaxSupportedAge used when none is configured
-// (6 months).
+// DefaultMaxSupportedAge (6 months) applies when MaxSupportedAge is unset.
 const DefaultMaxSupportedAge = 4320 * time.Hour
 
 // ImageFilter defines admission criteria for source images.

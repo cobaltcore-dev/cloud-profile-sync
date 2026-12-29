@@ -55,9 +55,7 @@ func validMachineImage(name string, versions ...string) gardenerv1beta1.MachineI
 }
 
 // setMaxSupportedAge sets classification.maxSupportedAge on every machine image
-// update of the ManagedCloudProfile, so versions published longer ago than d are
-// expired (removed unless a Shoot references them). Call it after the updates are
-// assigned.
+// update. Call it after the updates are assigned.
 func setMaxSupportedAge(mcp *v1alpha1.ManagedCloudProfile, d time.Duration) {
 	for i := range mcp.Spec.MachineImageUpdates {
 		u := &mcp.Spec.MachineImageUpdates[i]
@@ -368,8 +366,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(mi[0].Name).To(Equal("the-image"))
 		vers := mi[0].Versions
 		Expect(versionsByMachineImage(cloudProfile, "the-image")).To(ConsistOf("1.0.0", "1.0.1+abc"))
-		// 1.0.1+abc is the latest version, so it is supported; the older 1.0.0 is
-		// deprecated. Each expires the default max supported age after it was published.
+		// 1.0.1+abc is the latest, 1.0.0 is deprecated.
 		wantExpiry := time.Now().Add(-defaultPushAge + v1alpha1.DefaultMaxSupportedAge)
 		for _, v := range vers {
 			Expect(v.Architectures).To(Equal([]string{"amd64"}))
@@ -453,8 +450,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(expiration).NotTo(BeNil())
 		Expect(expiration.Time).To(BeTemporally("~", time.Now(), time.Minute))
 
-		// A version the blocklist does not touch is classified normally: with 1.0.1+abc
-		// blocked it is the latest, so it is supported.
+		// 1.0.1+abc is blocked, so 1.0.0 is the latest.
 		classification, expiration = legacyLifecycle(versionByName(cloudProfile, "1.0.0"))
 		Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationSupported)))
 		Expect(expiration).NotTo(BeNil())
@@ -469,9 +465,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		later := metav1.NewTime(time.Now().AddDate(1, 0, 0))
 		deprecated := gardenerv1beta1.ClassificationDeprecated
 
-		// A live CloudProfile whose version already carries a far-future
-		// expiration date, e.g. stamped earlier by another source. The reconciler
-		// never reads the live CloudProfile's dates, so it must not postpone the expiry.
+		// A live far-future date must not postpone the computed expiry.
 		var existing gardenerv1beta1.CloudProfile
 		existing.Name = name
 		existing.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
@@ -516,8 +510,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		first := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
 		deprecated := gardenerv1beta1.ClassificationDeprecated
 
-		// A live CloudProfile as an earlier reconcile left it: the blocked version
-		// was stamped two hours ago.
+		// Live CloudProfile: the blocked version was stamped two hours ago.
 		var existing gardenerv1beta1.CloudProfile
 		existing.Name = name
 		existing.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
@@ -589,8 +582,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 	})
 
 	Describe("version classification", func() {
-		// Every spec uses its own repository: the registry keeps pushed tags
-		// between specs.
+		// One repository per spec: the registry keeps tags between specs.
 		const classifyRepo = "account/classify-repo"
 		const stableRepo = "account/classify-stable-repo"
 		const day = 24 * time.Hour
@@ -625,8 +617,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		}
 
 		It("anchors expiry to the publish time, deprecates older versions and prunes expired versions", func(ctx SpecContext) {
-			// 1.0.0 and 2.0.0 are past the max supported age; 1.1.0 is an older minor
-			// of major 1; 1.2.0 is the newest minor of major 1.
+			// 1.0.0 and 2.0.0 are expired; 1.2.0 is the latest of major 1.
 			published := map[string]time.Time{
 				"1.0.0": publishedAgo(maxAge + 30*day),
 				"1.1.0": publishedAgo(100 * day),
@@ -663,8 +654,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			Expect(expiration.Time).To(BeTemporally("~", published["1.1.0"].Add(maxAge), time.Minute))
 			Expect(expiration.Time).To(BeTemporally(">", time.Now()), "a deprecated version keeps its deprecation window")
 
-			// Gardener rejects classification "expired" without the lifecycle feature
-			// gate; an expired, referenced version is deprecated with a past date.
+			// Never "expired" (Gardener rejects it): deprecated with a past date.
 			classification, expiration = legacyLifecycle(classifiedVersion(cp, "2.0.0"))
 			Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationDeprecated)))
 			Expect(expiration.Time).To(BeTemporally("~", published["2.0.0"].Add(maxAge), time.Minute))
@@ -681,7 +671,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			keppelAPI.setPushed(repo, "1.0.0", publishedAgo(maxAge+30*day))
 			keppelAPI.setPushed(repo, "2.0.0", publishedAgo(day))
 
-			// The live CloudProfile already holds an earlier date than publishedAt+maxAge.
+			// The live date is earlier than the computed one.
 			earlier := metav1.NewTime(time.Now().Add(-40 * day).Truncate(time.Second))
 			deprecated := gardenerv1beta1.ClassificationDeprecated
 			var existing gardenerv1beta1.CloudProfile
@@ -1286,9 +1276,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		pushImage(ctx, gcRepo, newVersion, nil)
 		keppelAPI.setPushed(gcRepo, oldVersion, publishedAgo(48*time.Hour))
 
-		// Both versions come from the source. The base declares no machine images
-		// (hand-declared base images are never pruned, and an entry with nil
-		// Versions is rejected by the CRD).
+		// Both versions come from the source: the base has no machine images.
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
@@ -1463,8 +1451,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			g.Expect(err).ToNot(HaveOccurred())
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 
-		// Wait for the CloudProfile to exist with both versions, then confirm
-		// expiry never removes the unreferenced, stale oldVersion while paused.
+		// While paused, the stale oldVersion is not removed.
 		Eventually(func(g Gomega) []string {
 			var cp gardenerv1beta1.CloudProfile
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, &cp)).To(Succeed())
