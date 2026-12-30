@@ -74,6 +74,26 @@ var _ = Describe("ImageLifecycle.TagFilter", func() {
 			)).To(Equal([]string{"2150.14.0-baremetal-sci-usi-amd64", "2150.14.1-baremetal-sci-usi-amd64", flavoredTag}))
 		})
 
+		It("applies an upper bound and a range to flavored tags", func() {
+			f := newFilter(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 <2200.0.0"}})
+			Expect(keptOf(f,
+				"2150.13.0-baremetal-sci-usi-amd64",
+				"2150.14.0-baremetal-sci-usi-amd64",
+				"2199.9.9-baremetal-sci-usi-amd64",
+				"2200.0.0-baremetal-sci-usi-amd64",
+				flavoredTag,
+			)).To(Equal([]string{
+				"2150.14.0-baremetal-sci-usi-amd64",
+				"2199.9.9-baremetal-sci-usi-amd64",
+			}))
+		})
+
+		It("still keeps an above-range tag that a Shoot references", func() {
+			f := newFilter(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2200.0.0"}}, "2262.0.0")
+			Expect(keptOf(f, "2262.0.0-baremetal-sci-usi-amd64", "2263.0.0-baremetal-sci-usi-amd64")).
+				To(Equal([]string{"2262.0.0-baremetal-sci-usi-amd64"}))
+		})
+
 		It("applies every term of an entry and ORs entries", func() {
 			f := newFilter(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 2150.*", "2262.*"}})
 			Expect(keptOf(f,

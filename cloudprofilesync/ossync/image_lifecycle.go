@@ -284,6 +284,8 @@ const (
 	opMatch patternOp = iota
 	// opGreaterOrEqual admits versions at or above the pattern's version.
 	opGreaterOrEqual
+	// opLess admits versions strictly below the pattern's version.
+	opLess
 )
 
 // versionPattern is a match over semantic version components.
@@ -293,11 +295,12 @@ const (
 // pattern are treated as wildcards, so "2150" and "2150.*" both mean
 // "major == 2150, any minor, any patch".
 //
-// With a ">=" prefix it is an inclusive lower bound on a complete version: all
-// three components are fixed, with no wildcards and no omitted components, so
-// ">=2150.14.0" admits 2150.14.0 and everything above it. Prerelease and build
-// metadata are ignored when comparing, as for glob patterns. No other operator
-// is supported.
+// With a ">=" or "<" prefix it is a bound on a complete version: all three
+// components are fixed, with no wildcards and no omitted components. ">=2150.14.0"
+// is an inclusive lower bound and admits 2150.14.0 and everything above it;
+// "<2200.0.0" is an exclusive upper bound and admits everything below 2200.0.0.
+// Prerelease and build metadata are ignored when comparing, as for glob
+// patterns. No other operator is supported.
 type versionPattern struct {
 	op                  patternOp
 	major, minor, patch patternComponent
@@ -310,8 +313,8 @@ type patternComponent struct {
 
 // parseVersionPattern parses a pattern such as "2150.*", "2150.1.0" or
 // ">=2150.14.0" into a versionPattern. Only "*" and non-negative integers are
-// accepted per component; at most three components are allowed. A lower-bound
-// pattern (">=") must be a complete major.minor.patch version without wildcards.
+// accepted per component; at most three components are allowed. A bound pattern
+// (">=" or "<") must be a complete major.minor.patch version without wildcards.
 func parseVersionPattern(pattern string) (versionPattern, error) {
 	trimmed := strings.TrimSpace(pattern)
 	if trimmed == "" {
@@ -320,15 +323,17 @@ func parseVersionPattern(pattern string) (versionPattern, error) {
 	op := opMatch
 	if rest, ok := strings.CutPrefix(trimmed, ">="); ok {
 		op, trimmed = opGreaterOrEqual, rest
+	} else if rest, ok := strings.CutPrefix(trimmed, "<"); ok && !strings.HasPrefix(rest, "=") {
+		op, trimmed = opLess, rest
 	} else if trimmed[0] == '>' || trimmed[0] == '<' || trimmed[0] == '=' {
-		return versionPattern{}, errors.New(`unsupported operator: only ">=" is supported`)
+		return versionPattern{}, errors.New(`unsupported operator: only ">=" and "<" are supported`)
 	}
 	parts := strings.Split(trimmed, ".")
 	if len(parts) > 3 {
 		return versionPattern{}, errors.New("pattern has more than three components")
 	}
 	if op != opMatch && len(parts) != 3 {
-		return versionPattern{}, errors.New("lower-bound pattern must be a complete major.minor.patch version")
+		return versionPattern{}, errors.New("bound pattern must be a complete major.minor.patch version")
 	}
 	// Default omitted trailing components to wildcards.
 	vp := versionPattern{
@@ -344,7 +349,7 @@ func parseVersionPattern(pattern string) (versionPattern, error) {
 			return versionPattern{}, err
 		}
 		if op != opMatch && comp.wildcard {
-			return versionPattern{}, errors.New("lower-bound pattern must not contain wildcards")
+			return versionPattern{}, errors.New("bound pattern must not contain wildcards")
 		}
 		*targets[i] = comp
 	}
@@ -366,10 +371,14 @@ func (p versionPattern) matches(v semver.Version) bool {
 	if p.op == opMatch {
 		return p.major.matches(v.Major) && p.minor.matches(v.Minor) && p.patch.matches(v.Patch)
 	}
-	// A lower-bound pattern has no wildcards (enforced by parseVersionPattern),
-	// so compare the core versions directly.
+	// A bound pattern has no wildcards (enforced by parseVersionPattern), so
+	// compare the core versions directly.
 	bound := semver.Version{Major: uint64(p.major.value), Minor: uint64(p.minor.value), Patch: uint64(p.patch.value)} //nolint:gosec // values are validated to be non-negative in parsePatternComponent
-	return semver.Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch}.Compare(bound) >= 0
+	cmp := semver.Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch}.Compare(bound)
+	if p.op == opLess {
+		return cmp < 0
+	}
+	return cmp >= 0
 }
 
 func (c patternComponent) matches(v uint64) bool {

@@ -617,7 +617,17 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Entry("allowlist entry with an invalid second term",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 2150.x"}}, "allowedVersionPatterns"),
 		Entry("allowlist entry with an unsupported operator in the second term",
-			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 <2200.0.0"}}, "allowedVersionPatterns"),
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 <=2200.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound with a wildcard",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2200.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound with an omitted component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2200.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound that is not a version",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<"}}, "allowedVersionPatterns"),
+		Entry("allowlist <= operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<=2200.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<99999999999999999999.0.0"}}, "allowedVersionPatterns"),
 		Entry("allowlist entry with a double space between terms",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0  2150.*"}}, "allowedVersionPatterns"),
 		Entry("allowlist entry with a trailing space",
@@ -663,7 +673,8 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{ociUpdateWithConfig(&v1alpha1.MachineImageConfig{
 			BlockedVersions: []string{"2150.10.0", "1.0.1+abc", "1.0.1_abc", "1890.0.0-sci-usi", "1.2.3-rc.1+build.5"},
 			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*", ">=2150.14.0", ">=2150.14.3", ">=0.0.0",
-				">=2150.14.0 2150.*", "2150.* *.14.*", ">=2150.14.0 >=2150.15.0 2150.*"},
+				">=2150.14.0 2150.*", "2150.* *.14.*", ">=2150.14.0 >=2150.15.0 2150.*",
+				"<2200.0.0", "<0.0.0", ">=2150.14.0 <2200.0.0", "<2200.0.0 >=2150.14.0 2150.*"},
 		})}
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
