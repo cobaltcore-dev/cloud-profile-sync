@@ -141,6 +141,65 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 				[]string{">=0.0.0"},
 				[]ossync.SourceImage{{Version: "0.0.0"}, {Version: "1.2.3"}},
 				[]string{"0.0.0", "1.2.3"}),
+			Entry("terms in one entry are ANDed: glob with lower bound",
+				[]string{">=2150.14.0 2150.*"},
+				[]ossync.SourceImage{{Version: "2150.13.9"}, {Version: "2150.14.0"}, {Version: "2150.19.0"}, {Version: "2151.0.0"}, {Version: "2262.0.0"}},
+				[]string{"2150.14.0", "2150.19.0"}),
+			Entry("ANDed entry and a second entry are ORed",
+				[]string{">=2150.14.0 2150.*", "2262.*"},
+				[]ossync.SourceImage{{Version: "2150.13.9"}, {Version: "2150.14.0"}, {Version: "2151.0.0"}, {Version: "2262.1.0"}},
+				[]string{"2150.14.0", "2262.1.0"}),
+			Entry("an entry with contradictory terms matches nothing",
+				[]string{"2150.* 2262.*"},
+				[]ossync.SourceImage{{Version: "2150.1.0"}, {Version: "2262.0.0"}},
+				[]string{}),
+			Entry("whitespace between terms is flexible and order does not matter",
+				[]string{"  2150.*\t>=2150.14.0 "},
+				[]ossync.SourceImage{{Version: "2150.13.0"}, {Version: "2150.14.0"}},
+				[]string{"2150.14.0"}),
+			Entry("three terms must all match",
+				[]string{">=2150.14.0 2150.* *.19.*"},
+				[]ossync.SourceImage{{Version: "2150.14.0"}, {Version: "2150.19.0"}, {Version: "2151.19.0"}},
+				[]string{"2150.19.0"}),
+			Entry("upper bound excludes the bound itself",
+				[]string{"<2200.0.0"},
+				[]ossync.SourceImage{{Version: "2199.99.99"}, {Version: "2200.0.0"}, {Version: "2200.0.1"}, {Version: "2262.0.0"}},
+				[]string{"2199.99.99"}),
+			Entry("upper bound compares major before minor and patch",
+				[]string{"<2150.14.3"},
+				[]ossync.SourceImage{{Version: "2149.99.99"}, {Version: "2150.14.2"}, {Version: "2150.14.3"}, {Version: "2150.15.0"}, {Version: "2151.0.0"}},
+				[]string{"2149.99.99", "2150.14.2"}),
+			Entry("lower and upper bound form a half-open range",
+				[]string{">=2150.14.0 <2200.0.0"},
+				[]ossync.SourceImage{{Version: "2150.13.9"}, {Version: "2150.14.0"}, {Version: "2199.9.9"}, {Version: "2200.0.0"}, {Version: "2262.0.0"}},
+				[]string{"2150.14.0", "2199.9.9"}),
+			Entry("range terms are order independent",
+				[]string{"<2200.0.0 >=2150.14.0"},
+				[]ossync.SourceImage{{Version: "2150.13.9"}, {Version: "2150.14.0"}, {Version: "2200.0.0"}},
+				[]string{"2150.14.0"}),
+			Entry("range combined with a glob",
+				[]string{">=2150.14.0 <2200.0.0 2150.*"},
+				[]ossync.SourceImage{{Version: "2150.13.0"}, {Version: "2150.14.0"}, {Version: "2151.0.0"}, {Version: "2199.0.0"}},
+				[]string{"2150.14.0"}),
+			Entry("an empty range matches nothing",
+				[]string{">=2200.0.0 <2150.0.0"},
+				[]ossync.SourceImage{{Version: "2100.0.0"}, {Version: "2300.0.0"}},
+				[]string{}),
+			Entry("a range and a second entry are ORed",
+				[]string{">=2150.14.0 <2200.0.0", "2262.*"},
+				[]ossync.SourceImage{{Version: "2150.13.0"}, {Version: "2150.14.0"}, {Version: "2200.0.0"}, {Version: "2262.0.0"}},
+				[]string{"2150.14.0", "2262.0.0"}),
+			Entry("upper bound at zero matches nothing",
+				[]string{"<0.0.0"},
+				[]ossync.SourceImage{{Version: "0.0.0"}, {Version: "1.0.0"}},
+				[]string{}),
+			Entry("upper bound ignores prerelease and uses the clean version",
+				[]string{"<2150.15.0"},
+				[]ossync.SourceImage{
+					{Version: "2150.15.0-amd64", CleanVersion: "2150.15.0"},
+					{Version: "2150.14.0-amd64", CleanVersion: "2150.14.0"},
+				},
+				[]string{"2150.14.0-amd64"}),
 			Entry("lower-bound and glob patterns are ORed",
 				[]string{">=2428.0.0", "2150.*"},
 				[]ossync.SourceImage{{Version: "2150.1.0"}, {Version: "2262.0.0"}, {Version: "2428.0.0"}},
@@ -160,7 +219,7 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 
 		It("rejects malformed patterns at construction, naming the image and pattern", func() {
 			bad := []string{"2150.x", "2150.1.0.0", "", "2150.*.*.*", "v2150.*", "-1.*", "+2150.*", "02150.*",
-				">", ">=", ">*", ">*.1.0", ">2150.*.3", ">2150.1.0.0",
+				">", ">=", "<", "<=", "<=2200.0.0", "<2200", "<2200.0", "<2200.*", "<2200.0.*", "<*.0.0", "<<2200.0.0", "<>2200.0.0", "<2200.0.0.0", "=2200.0.0", ">*", "   ", "2150.* >2150.14.0", ">=2150.14.0 2150.x", ">=2150.14.0 >=", ">*.1.0", ">2150.*.3", ">2150.1.0.0",
 				">>=2150.14.0", ">2150.14.0", ">2150.14.*", ">=2150.14.*", ">2150.*.*", ">2150", ">2150.14", ">=2150", ">*.*.*", "> 2150.x", ">>2150", "=>2150", "<2150"}
 			for _, pattern := range bad {
 				lc, err := ossync.NewImageLifecycle(logr.Discard(),
@@ -172,8 +231,8 @@ var _ = Describe("ImageLifecycle.FilterByBlocklist", func() {
 
 		It("reports every malformed pattern, not just the first", func() {
 			_, err := ossync.NewImageLifecycle(logr.Discard(),
-				&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.x", "2150.*", "<1"}}, "test", nil, now)
-			Expect(err).To(MatchError(And(ContainSubstring(`"2150.x"`), ContainSubstring(`"<1"`))))
+				&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.x", "2150.*", "<=1.0.0"}}, "test", nil, now)
+			Expect(err).To(MatchError(And(ContainSubstring(`"2150.x"`), ContainSubstring(`"<=1.0.0"`))))
 		})
 
 		It("does not validate when no allowlist is configured", func() {

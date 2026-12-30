@@ -69,7 +69,7 @@ func NewImageLifecycle(log logr.Logger, config *v1alpha1.MachineImageConfig, ima
 type lifecycleRules struct {
 	// blocked holds the blocked versions in normalized (SourceImage.Version) space.
 	blocked map[string]struct{}
-	// patterns holds the parsed allowed version patterns.
+	// patterns holds the parsed allowlist entries (OR of ANDs).
 	patterns versionPatterns
 	// configured reports whether a blocklist or allowlist is set at all.
 	configured bool
@@ -89,12 +89,12 @@ func compileRules(config *v1alpha1.MachineImageConfig) (lifecycleRules, error) {
 	}
 	var errs []error
 	for _, p := range config.AllowedVersionPatterns {
-		vp, err := parseVersionPattern(p)
+		all, err := parseVersionPatternAll(p)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("invalid allowed version pattern %q: %w", p, err))
 			continue
 		}
-		r.patterns = append(r.patterns, vp)
+		r.patterns = append(r.patterns, all)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return lifecycleRules{}, err
@@ -226,20 +226,54 @@ func isIncluded(img SourceImage, blocked map[string]struct{}, patterns versionPa
 	return len(patterns) == 0 || patterns.matches(img.effectiveVersion())
 }
 
-// versionPatterns is a set of allowed version patterns.
-type versionPatterns []versionPattern
+// versionPatterns is the compiled allowlist: a version is allowed when it
+// satisfies at least one entry (OR).
+type versionPatterns []versionPatternAll
+
+// versionPatternAll is one allowlist entry: a version satisfies it only when it
+// satisfies every term (AND). An entry written as a single pattern has one term.
+type versionPatternAll []versionPattern
 
 func (vps versionPatterns) matches(version string) bool {
 	parsed, err := semver.ParseTolerant(version)
 	if err != nil {
 		return false
 	}
-	for _, vp := range vps {
-		if vp.matches(parsed) {
+	for _, all := range vps {
+		if all.matches(parsed) {
 			return true
 		}
 	}
 	return false
+}
+
+func (all versionPatternAll) matches(v semver.Version) bool {
+	for _, vp := range all {
+		if !vp.matches(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseVersionPatternAll parses one allowlist entry: one or more version
+// patterns separated by whitespace, all of which must match (e.g.
+// ">=2150.14.0 2150.*" means 2150.x from 2150.14.0 on). Every term is
+// validated by parseVersionPattern, and the first malformed term is reported.
+func parseVersionPatternAll(entry string) (versionPatternAll, error) {
+	terms := strings.Fields(entry)
+	if len(terms) == 0 {
+		return nil, errors.New("pattern is empty")
+	}
+	all := make(versionPatternAll, 0, len(terms))
+	for _, term := range terms {
+		vp, err := parseVersionPattern(term)
+		if err != nil {
+			return nil, fmt.Errorf("term %q: %w", term, err)
+		}
+		all = append(all, vp)
+	}
+	return all, nil
 }
 
 // patternOp is how a versionPattern compares a version against its components.
@@ -250,6 +284,8 @@ const (
 	opMatch patternOp = iota
 	// opGreaterOrEqual admits versions at or above the pattern's version.
 	opGreaterOrEqual
+	// opLess admits versions strictly below the pattern's version.
+	opLess
 )
 
 // versionPattern is a match over semantic version components.
@@ -259,11 +295,12 @@ const (
 // pattern are treated as wildcards, so "2150" and "2150.*" both mean
 // "major == 2150, any minor, any patch".
 //
-// With a ">=" prefix it is an inclusive lower bound on a complete version: all
-// three components are fixed, with no wildcards and no omitted components, so
-// ">=2150.14.0" admits 2150.14.0 and everything above it. Prerelease and build
-// metadata are ignored when comparing, as for glob patterns. No other operator
-// is supported.
+// With a ">=" or "<" prefix it is a bound on a complete version: all three
+// components are fixed, with no wildcards and no omitted components. ">=2150.14.0"
+// is an inclusive lower bound and admits 2150.14.0 and everything above it;
+// "<2200.0.0" is an exclusive upper bound and admits everything below 2200.0.0.
+// Prerelease and build metadata are ignored when comparing, as for glob
+// patterns. No other operator is supported.
 type versionPattern struct {
 	op                  patternOp
 	major, minor, patch patternComponent
@@ -276,8 +313,8 @@ type patternComponent struct {
 
 // parseVersionPattern parses a pattern such as "2150.*", "2150.1.0" or
 // ">=2150.14.0" into a versionPattern. Only "*" and non-negative integers are
-// accepted per component; at most three components are allowed. A lower-bound
-// pattern (">=") must be a complete major.minor.patch version without wildcards.
+// accepted per component; at most three components are allowed. A bound pattern
+// (">=" or "<") must be a complete major.minor.patch version without wildcards.
 func parseVersionPattern(pattern string) (versionPattern, error) {
 	trimmed := strings.TrimSpace(pattern)
 	if trimmed == "" {
@@ -286,15 +323,17 @@ func parseVersionPattern(pattern string) (versionPattern, error) {
 	op := opMatch
 	if rest, ok := strings.CutPrefix(trimmed, ">="); ok {
 		op, trimmed = opGreaterOrEqual, rest
+	} else if rest, ok := strings.CutPrefix(trimmed, "<"); ok && !strings.HasPrefix(rest, "=") {
+		op, trimmed = opLess, rest
 	} else if trimmed[0] == '>' || trimmed[0] == '<' || trimmed[0] == '=' {
-		return versionPattern{}, errors.New(`unsupported operator: only ">=" is supported`)
+		return versionPattern{}, errors.New(`unsupported operator: only ">=" and "<" are supported`)
 	}
 	parts := strings.Split(trimmed, ".")
 	if len(parts) > 3 {
 		return versionPattern{}, errors.New("pattern has more than three components")
 	}
 	if op != opMatch && len(parts) != 3 {
-		return versionPattern{}, errors.New("lower-bound pattern must be a complete major.minor.patch version")
+		return versionPattern{}, errors.New("bound pattern must be a complete major.minor.patch version")
 	}
 	// Default omitted trailing components to wildcards.
 	vp := versionPattern{
@@ -310,7 +349,7 @@ func parseVersionPattern(pattern string) (versionPattern, error) {
 			return versionPattern{}, err
 		}
 		if op != opMatch && comp.wildcard {
-			return versionPattern{}, errors.New("lower-bound pattern must not contain wildcards")
+			return versionPattern{}, errors.New("bound pattern must not contain wildcards")
 		}
 		*targets[i] = comp
 	}
@@ -332,10 +371,14 @@ func (p versionPattern) matches(v semver.Version) bool {
 	if p.op == opMatch {
 		return p.major.matches(v.Major) && p.minor.matches(v.Minor) && p.patch.matches(v.Patch)
 	}
-	// A lower-bound pattern has no wildcards (enforced by parseVersionPattern),
-	// so compare the core versions directly.
+	// A bound pattern has no wildcards (enforced by parseVersionPattern), so
+	// compare the core versions directly.
 	bound := semver.Version{Major: uint64(p.major.value), Minor: uint64(p.minor.value), Patch: uint64(p.patch.value)} //nolint:gosec // values are validated to be non-negative in parsePatternComponent
-	return semver.Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch}.Compare(bound) >= 0
+	cmp := semver.Version{Major: v.Major, Minor: v.Minor, Patch: v.Patch}.Compare(bound)
+	if p.op == opLess {
+		return cmp < 0
+	}
+	return cmp >= 0
 }
 
 func (c patternComponent) matches(v uint64) bool {

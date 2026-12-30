@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -141,6 +142,45 @@ var _ = Describe("OCI tag filter", func() {
 		Expect(err).To(Succeed())
 		Expect(versions).To(BeEmpty())
 		Expect(recorder.requested()).To(BeEmpty())
+	})
+
+	It("logs at info level when every tag is excluded", func(ctx SpecContext) {
+		pushTag(ctx, "tagfilter-log", "2150.1.0-baremetal-sci-usi-amd64", "2150.1.0")
+		pushTag(ctx, "tagfilter-log", "2254.0.0-baremetal-sci-usi-amd64", "2254.0.0")
+
+		var logs strings.Builder
+		log := funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{Verbosity: 0})
+		lc, err := ossync.NewImageLifecycle(logr.Discard(), &v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"9999.*"}}, "test", nil, time.Now())
+		Expect(err).To(Succeed())
+		o, err := oci.NewOCI(ocirepo.Params{Registry: recorder.host(), Repository: "tagfilter-log", Insecure: true}, 4, log.WithValues("image", "the-image"), nil, nil, lc.TagFilter())
+		Expect(err).To(Succeed())
+
+		versions, err := o.GetVersions(ctx)
+		Expect(err).To(Succeed())
+		Expect(versions).To(BeEmpty())
+		Expect(logs.String()).To(And(
+			ContainSubstring("all OCI tags were excluded by the blocklist/allowlist"),
+			ContainSubstring(`"image"="the-image"`),
+			ContainSubstring(`"repository"="tagfilter-log"`),
+			ContainSubstring(`"tags"=2`),
+		))
+	})
+
+	It("does not log the all-excluded message when some tag is admitted", func(ctx SpecContext) {
+		pushTag(ctx, "tagfilter-nolog", "2150.1.0-baremetal-sci-usi-amd64", "2150.1.0")
+		pushTag(ctx, "tagfilter-nolog", "2254.0.0-baremetal-sci-usi-amd64", "2254.0.0")
+
+		var logs strings.Builder
+		log := funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{Verbosity: 0})
+		lc, err := ossync.NewImageLifecycle(logr.Discard(), &v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2254.*"}}, "test", nil, time.Now())
+		Expect(err).To(Succeed())
+		o, err := oci.NewOCI(ocirepo.Params{Registry: recorder.host(), Repository: "tagfilter-nolog", Insecure: true}, 4, log, nil, nil, lc.TagFilter())
+		Expect(err).To(Succeed())
+
+		versions, err := o.GetVersions(ctx)
+		Expect(err).To(Succeed())
+		Expect(versions).To(HaveLen(1))
+		Expect(logs.String()).NotTo(ContainSubstring("all OCI tags were excluded"))
 	})
 
 	It("fetches every tag when no tag filter is configured", func(ctx SpecContext) {
