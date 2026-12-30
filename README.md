@@ -57,6 +57,9 @@ spec:
       # "2150.*" means major 2150, any minor/patch.
       allowedVersionPatterns:
       - "2150.*"
+      # ">=" admits a complete major.minor.patch version (no wildcards) and
+      # everything above it: ">=2150.14.0" admits 2150.14.0 and up.
+      - ">=2262.0.0"
   garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
     enabled: true
     maxAge: 168h
@@ -67,6 +70,13 @@ A version excluded by `config` (blocked, or not matching a non-empty
 references it, it is kept instead, marked `deprecated` with `expirationDate` set
 to the time of the reconcile, so Gardener treats it as expired and force-migrates
 the Shoots at their next maintenance window.
+
+For OCI sources, `config` is also applied to the registry tags *before* their
+manifests are fetched, so tags that would be excluded are never pulled. A tag is
+judged by its semantic version prefix (for example `2254.0.0` for the tag
+`2254.0.0-baremetal-sci-usi-amd64`). Tags that are not valid semver, and tags
+referenced by a Shoot, are always fetched; the exclusion rules above are then
+applied to the fetched images as usual.
 
 If `config` removes every version for an image (for example, blocking the only
 supported version, or an allowlist that matches nothing), the image is left

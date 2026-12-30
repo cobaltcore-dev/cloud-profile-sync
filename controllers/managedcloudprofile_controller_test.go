@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -59,13 +60,13 @@ func (f *emptyOCISource) GetVersions(ctx context.Context) ([]ossync.SourceImage,
 
 type fakeFactory struct{}
 
-func (f *fakeFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
+func (f *fakeFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter, _ ossync.TagFilter) (ossync.Source, error) {
 	return &fakeOCISource{}, nil
 }
 
 type emptyFactory struct{}
 
-func (f *emptyFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
+func (f *emptyFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter, _ ossync.TagFilter) (ossync.Source, error) {
 	return &emptyOCISource{}, nil
 }
 
@@ -80,11 +81,33 @@ func (f *listOCISource) GetVersions(ctx context.Context) ([]ossync.SourceImage, 
 
 type listFactory struct{ images []ossync.SourceImage }
 
-func (f *listFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
+func (f *listFactory) Create(params ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter, _ ossync.TagFilter) (ossync.Source, error) {
 	return &listOCISource{images: f.images}, nil
 }
 
-func (m *mockOCIFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter) (ossync.Source, error) {
+// tagFilterCapturingFactory records the TagFilter the reconciler hands to the
+// OCI source factory and serves a fixed list of images.
+type tagFilterCapturingFactory struct {
+	images []ossync.SourceImage
+
+	mu     sync.Mutex
+	filter ossync.TagFilter
+}
+
+func (f *tagFilterCapturingFactory) Create(_ ocirepo.Params, _ int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter, tagFilter ossync.TagFilter) (ossync.Source, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.filter = tagFilter
+	return &listOCISource{images: f.images}, nil
+}
+
+func (f *tagFilterCapturingFactory) captured() ossync.TagFilter {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.filter
+}
+
+func (m *mockOCIFactory) Create(params ocirepo.Params, parallel int64, _ logr.Logger, _ map[string]string, _ *v1alpha1.ImageFilter, _ ossync.TagFilter) (ossync.Source, error) {
 	return m.createFunc(params, parallel)
 }
 
@@ -135,8 +158,9 @@ func setGC(mcp *v1alpha1.ManagedCloudProfile, cfg *v1alpha1.GarbageCollectionCon
 }
 
 // referencingShoot returns a Shoot whose single worker pool uses the given
-// machine image version from the named CloudProfile.
-func referencingShoot(name, cloudProfile, imageName, version string) *gardenerv1beta1.Shoot {
+// version of the "the-image" machine image (see ociUpdateWithConfig) from the
+// named CloudProfile.
+func referencingShoot(name, cloudProfile, version string) *gardenerv1beta1.Shoot {
 	return &gardenerv1beta1.Shoot{
 		Name:      name,
 		Namespace: metav1.NamespaceDefault,
@@ -146,7 +170,7 @@ func referencingShoot(name, cloudProfile, imageName, version string) *gardenerv1
 				Workers: []gardenerv1beta1.Worker{{
 					Name: "worker1",
 					Machine: gardenerv1beta1.Machine{
-						Image: &gardenerv1beta1.ShootMachineImage{Name: imageName, Version: &version},
+						Image: &gardenerv1beta1.ShootMachineImage{Name: "the-image", Version: &version},
 					},
 				}},
 			},
@@ -479,7 +503,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 
 		// The Shoot must exist before the first reconcile so the version is seen
 		// as referenced. The suite's AfterEach removes all Shoots.
-		shoot := referencingShoot("blocked-referenced-shoot", mcp.Name, "the-image", "1.0.1+abc")
+		shoot := referencingShoot("blocked-referenced-shoot", mcp.Name, "1.0.1+abc")
 		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
@@ -532,7 +556,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
 			ociUpdateWithConfig(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"1.0.1+abc"}}),
 		}
-		shoot := referencingShoot("blocked-later-expiry-shoot", name, "the-image", "1.0.1+abc")
+		shoot := referencingShoot("blocked-later-expiry-shoot", name, "1.0.1+abc")
 		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
@@ -557,7 +581,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			ociUpdateWithConfig(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"9999.*"}}),
 		}
 
-		shoot := referencingShoot("allowlist-referenced-shoot", mcp.Name, "the-image", "1.0.0")
+		shoot := referencingShoot("allowlist-referenced-shoot", mcp.Name, "1.0.0")
 		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
@@ -590,6 +614,28 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.1.0.0"}}, "allowedVersionPatterns"),
 		Entry("allowlist pattern with a leading zero",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"02150.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist component too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=99999999999999999999.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist glob component too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"1234567890.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist with the unsupported > operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.14.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a trailing wildcard",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.14.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with an omitted component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with only a major",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a wildcard major",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">*"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a wildcard before a fixed component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.*.3"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with too many components",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.1.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison without a version",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">="}}, "allowedVersionPatterns"),
+		Entry("allowlist with an unsupported operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2150"}}, "allowedVersionPatterns"),
 		Entry("empty allowlist pattern",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{""}}, "allowedVersionPatterns"),
 		Entry("blocked version that is not a semantic version",
@@ -606,7 +652,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{ociUpdateWithConfig(&v1alpha1.MachineImageConfig{
 			BlockedVersions:        []string{"2150.10.0", "1.0.1+abc", "1.0.1_abc", "1890.0.0-sci-usi", "1.2.3-rc.1+build.5"},
-			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*"},
+			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*", ">=2150.14.0", ">=2150.14.3", ">=0.0.0"},
 		})}
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
@@ -1271,6 +1317,37 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		)
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+	})
+
+	It("hands the source a tag filter built from the config and Shoot references", func(ctx SpecContext) {
+		factory := &tagFilterCapturingFactory{images: []ossync.SourceImage{
+			{Version: "2254.0.0", Architectures: []string{"amd64"}},
+		}}
+		old := reconciler.OCISourceFactory
+		defer func() { reconciler.OCISourceFactory = old }()
+		reconciler.OCISourceFactory = factory
+
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-tag-filter"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
+			ociUpdateWithConfig(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2254.*"}}),
+		}
+		shoot := referencingShoot("tag-filter-shoot", mcp.Name, "2150.1.0")
+		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
+
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+
+		filter := factory.captured()
+		Expect(filter).NotTo(BeNil())
+		Expect(filter.Keep("2254.0.0-baremetal-sci-usi-amd64")).To(BeTrue(), "allowed")
+		Expect(filter.Keep("2428.0.0-baremetal-sci-usi-amd64")).To(BeFalse(), "not allowlisted")
+		Expect(filter.Keep("2150.1.0-baremetal-sci-usi-amd64")).To(BeTrue(), "excluded but Shoot-referenced")
+		Expect(filter.Keep("latest")).To(BeTrue(), "not semver, cannot be judged")
+
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, getCloudProfile(ctx, mcp.Name))).To(Succeed())
 	})
 
 	It("reports failure when GC version listing errors occur", func(ctx SpecContext) {

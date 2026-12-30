@@ -192,7 +192,14 @@ func (r *Reconciler) prepareMachineImageUpdate(
 			return nil, nil, nil, err
 		}
 	}
-	source, err := r.selectSource(ctx, log, update.Source)
+	lifecycle, err := ossync.NewImageLifecycle(log, update.Config, update.ImageName,
+		referencedVersions(shoots, mcp.Name, update.ImageName), time.Now())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// The lifecycle's tag filter lets the source skip excluded tags before
+	// fetching their manifests; FilterByBlocklist below remains authoritative.
+	source, err := r.selectSource(ctx, log, update.Source, lifecycle.TagFilter())
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -217,14 +224,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		MinVersionForUpdate: update.MinVersionForUpdate,
 		UpdateStrategy:      update.UpdateStrategy,
 		Filter:              gcFilter,
-	}
-
-	lifecycle := ossync.ImageLifecycle{
-		Log:        log,
-		Config:     update.Config,
-		ImageName:  update.ImageName,
-		Referenced: referencedVersions(shoots, mcp.Name, update.ImageName),
-		Now:        time.Now(),
 	}
 
 	sourceImages, err := updater.Fetch(ctx)
