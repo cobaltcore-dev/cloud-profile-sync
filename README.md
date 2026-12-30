@@ -51,15 +51,16 @@ spec:
       # blockedVersions excludes exact semantic versions even if present in the source.
       blockedVersions:
       - "2428.0.0"
-      # allowedVersionPatterns, when non-empty, keeps only versions matching at
-      # least one glob-style pattern. "*" matches any value at that semantic
-      # version component; omitted trailing components default to "*".
-      # "2150.*" means major 2150, any minor/patch.
+      # allowedVersionPatterns, when non-empty, keeps only versions that match at
+      # least one entry (entries are ORed). An entry is one or more terms separated
+      # by a space, and a version must match every term (terms are ANDed).
+      # A term is a glob or a lower bound. In a glob "*" matches any value at that
+      # semantic version component and omitted trailing components default to "*"
+      # ("2150.*" means major 2150, any minor/patch). A lower bound is ">=" followed
+      # by a complete major.minor.patch version, with no wildcards.
       allowedVersionPatterns:
-      - "2150.*"
-      # ">=" admits a complete major.minor.patch version (no wildcards) and
-      # everything above it: ">=2150.14.0" admits 2150.14.0 and up.
-      - ">=2262.0.0"
+      - ">=2150.14.0 2150.*" # 2150.x, but only from 2150.14.0 on
+      - ">=2262.0.0"         # OR anything from 2262.0.0 on
   garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
     enabled: true
     maxAge: 168h

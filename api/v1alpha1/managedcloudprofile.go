@@ -148,8 +148,15 @@ type MachineImageConfig struct {
 	// +kubebuilder:validation:items:Pattern=`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?([+_][0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`
 	BlockedVersions []string `json:"blockedVersions,omitempty"`
 
-	// AllowedVersionPatterns, when non-empty, admits only versions matching at
-	// least one pattern. A pattern is either a glob or a lower bound.
+	// AllowedVersionPatterns, when non-empty, admits only versions that satisfy
+	// at least one entry (OR).
+	//
+	// An entry is one or more terms separated by single spaces, and a version
+	// must match every term of an entry (AND). For example ">=2150.14.0 2150.*"
+	// admits 2150.x from 2150.14.0 on, and the list ["2150.*", "2262.*"] admits
+	// either major.
+	//
+	// A term is either a glob or a lower bound.
 	//
 	// A glob (e.g. "2150.*") is matched per semantic version component, where "*"
 	// matches any value at that level. It has one to three dot-separated
@@ -164,7 +171,7 @@ type MachineImageConfig struct {
 	//
 	// Components are limited to nine digits. An empty list allows all versions.
 	// +optional
-	// +kubebuilder:validation:items:Pattern=`^((\*|0|[1-9][0-9]{0,8})(\.(\*|0|[1-9][0-9]{0,8})){0,2}|>=(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))$`
+	// +kubebuilder:validation:items:Pattern=`^((\*|0|[1-9][0-9]{0,8})(\.(\*|0|[1-9][0-9]{0,8})){0,2}|>=(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))( ((\*|0|[1-9][0-9]{0,8})(\.(\*|0|[1-9][0-9]{0,8})){0,2}|>=(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})))*$`
 	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 
 	// Classification is added in #1594.

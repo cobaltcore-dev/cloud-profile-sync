@@ -69,7 +69,7 @@ func NewImageLifecycle(log logr.Logger, config *v1alpha1.MachineImageConfig, ima
 type lifecycleRules struct {
 	// blocked holds the blocked versions in normalized (SourceImage.Version) space.
 	blocked map[string]struct{}
-	// patterns holds the parsed allowed version patterns.
+	// patterns holds the parsed allowlist entries (OR of ANDs).
 	patterns versionPatterns
 	// configured reports whether a blocklist or allowlist is set at all.
 	configured bool
@@ -89,12 +89,12 @@ func compileRules(config *v1alpha1.MachineImageConfig) (lifecycleRules, error) {
 	}
 	var errs []error
 	for _, p := range config.AllowedVersionPatterns {
-		vp, err := parseVersionPattern(p)
+		all, err := parseVersionPatternAll(p)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("invalid allowed version pattern %q: %w", p, err))
 			continue
 		}
-		r.patterns = append(r.patterns, vp)
+		r.patterns = append(r.patterns, all)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return lifecycleRules{}, err
@@ -226,20 +226,54 @@ func isIncluded(img SourceImage, blocked map[string]struct{}, patterns versionPa
 	return len(patterns) == 0 || patterns.matches(img.effectiveVersion())
 }
 
-// versionPatterns is a set of allowed version patterns.
-type versionPatterns []versionPattern
+// versionPatterns is the compiled allowlist: a version is allowed when it
+// satisfies at least one entry (OR).
+type versionPatterns []versionPatternAll
+
+// versionPatternAll is one allowlist entry: a version satisfies it only when it
+// satisfies every term (AND). An entry written as a single pattern has one term.
+type versionPatternAll []versionPattern
 
 func (vps versionPatterns) matches(version string) bool {
 	parsed, err := semver.ParseTolerant(version)
 	if err != nil {
 		return false
 	}
-	for _, vp := range vps {
-		if vp.matches(parsed) {
+	for _, all := range vps {
+		if all.matches(parsed) {
 			return true
 		}
 	}
 	return false
+}
+
+func (all versionPatternAll) matches(v semver.Version) bool {
+	for _, vp := range all {
+		if !vp.matches(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseVersionPatternAll parses one allowlist entry: one or more version
+// patterns separated by whitespace, all of which must match (e.g.
+// ">=2150.14.0 2150.*" means 2150.x from 2150.14.0 on). Every term is
+// validated by parseVersionPattern, and the first malformed term is reported.
+func parseVersionPatternAll(entry string) (versionPatternAll, error) {
+	terms := strings.Fields(entry)
+	if len(terms) == 0 {
+		return nil, errors.New("pattern is empty")
+	}
+	all := make(versionPatternAll, 0, len(terms))
+	for _, term := range terms {
+		vp, err := parseVersionPattern(term)
+		if err != nil {
+			return nil, fmt.Errorf("term %q: %w", term, err)
+		}
+		all = append(all, vp)
+	}
+	return all, nil
 }
 
 // patternOp is how a versionPattern compares a version against its components.

@@ -199,7 +199,9 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	}
 	// The lifecycle's tag filter lets the source skip excluded tags before
 	// fetching their manifests; FilterByBlocklist below remains authoritative.
-	source, err := r.selectSource(ctx, log, update.Source, lifecycle.TagFilter())
+	// The source logs without knowing which machine image it serves, so give it
+	// a logger that carries the image name.
+	source, err := r.selectSource(ctx, log.WithValues("image", update.ImageName), update.Source, lifecycle.TagFilter())
 	if err != nil {
 		return nil, nil, nil, err
 	}
