@@ -81,14 +81,16 @@ func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCap
 	if err != nil {
 		return nil, err
 	}
-	return &OCI{
+	o := &OCI{
 		log:                    log,
 		repo:                   repo,
 		sema:                   semaphore.NewWeighted(parallel),
 		featureToCapabilityMap: featureToCapabilityMap,
 		imageFilter:            imageFilter,
 		tagFilter:              tagFilter,
-	}, nil
+	}
+
+	return o, nil
 }
 
 func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
@@ -169,7 +171,7 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 			out <- Result[collectedImage]{
 				value: collectedImage{
 					image: ossync.SourceImage{
-						Version:              strings.ReplaceAll(tag, "_", "+"), // Follow the helm convention
+						Version:              ossync.NormalizeTag(tag), // Follow the helm convention
 						CleanVersion:         cleanVersion,
 						Architectures:        []string{arch},
 						Capabilities:         capabilities,
@@ -203,25 +205,36 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 	if len(skipped) > 0 {
 		o.log.V(1).Info("skipped tags with errors", "count", len(skipped), "errors", errors.Join(skipped...))
 	}
-	images := applyImageFilter(o.log, items, o.imageFilter)
-	o.log.V(1).Info("collected OCI images", "fetched", len(items), "skipped", len(skipped), "afterFilter", len(images))
+	images := filterByFeatures(o.log, items, o.imageFilter)
+	o.log.Info("collected OCI images", "registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository, "listed", len(tags), "fetched", len(items), "skipped", len(skipped), "afterFilter", len(images))
 	if len(errs) == 0 && len(images) == 0 && len(skipped) == len(tags) {
-		return nil, fmt.Errorf("all %d tags were skipped; possible registry issue", len(tags))
+		if len(skipped) == 0 { // the registry listed no tags at all
+			return nil, fmt.Errorf("all %d tags were skipped; possible registry issue", len(tags))
+		}
+		return nil, fmt.Errorf("all %d tags were skipped; possible registry issue (first error: %w)", len(tags), skipped[0])
 	}
 	return images, errors.Join(errs...)
 }
 
-// applyImageFilter removes images whose feature_set annotations do not satisfy
+// filterByFeatures removes images whose feature_set annotations do not satisfy
 // every required value in filter. No-op when filter is nil.
-func applyImageFilter(log logr.Logger, items []collectedImage, filter *v1alpha1.ImageFilter) []ossync.SourceImage {
+func filterByFeatures(log logr.Logger, items []collectedImage, filter *v1alpha1.ImageFilter) []ossync.SourceImage {
 	images := make([]ossync.SourceImage, 0, len(items))
+	excludedImages := make([]string, 0, len(items))
 	for _, item := range items {
 		if filter != nil && !passesImageFilter(splitAnnotationRaw(item.featureSetRaw), filter) {
-			log.V(1).Info("image excluded by imageFilter", "version", item.image.Version)
+			excludedImages = append(excludedImages, item.image.Version)
 			continue
 		}
 		images = append(images, item.image)
 	}
+
+	if filter != nil {
+		ossync.LogFilterStep(log, "image-filter", len(items), len(images),
+			"requiredFeatureSetValues", filter.RequiredFeatureSetValues)
+		log.V(1).Info("excluded images by feature set", "versions", excludedImages)
+	}
+
 	return images
 }
 

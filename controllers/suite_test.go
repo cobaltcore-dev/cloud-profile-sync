@@ -44,6 +44,8 @@ var (
 	k8sManager ctrl.Manager
 	testEnv    *envtest.Environment
 	reg        *registry.Registry
+	front      *http.Server
+	keppelAPI  = newTestKeppel()
 	stop       context.CancelFunc
 	reconciler *controllers.Reconciler
 )
@@ -84,9 +86,9 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 	})
 	Expect(err).To(Succeed())
 
-	reconciler = &controllers.Reconciler{
-		Client: k8sManager.GetClient(),
-	}
+	// Capabilities only take effect for images that carry them, so enabling them
+	// here is inert for the specs that do not use featureToCapabilityMap.
+	reconciler = &controllers.Reconciler{Client: k8sManager.GetClient(), EnableCapabilities: true}
 	Expect(reconciler.SetupWithManager(k8sManager)).To(Succeed())
 
 	stopCtx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
@@ -102,7 +104,7 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 
 	reg, err = registry.NewRegistry(stopCtx, &configuration.Configuration{
 		Storage:    configuration.Storage{"inmemory": map[string]any{}},
-		HTTP:       configuration.HTTP{Addr: registryAddr},
+		HTTP:       configuration.HTTP{Addr: registryBackendAddr},
 		Validation: configuration.Validation{Disabled: true},
 		Log:        configuration.Log{Level: "error", AccessLog: configuration.AccessLog{Disabled: true}},
 	})
@@ -111,6 +113,13 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 	go func() {
 		defer GinkgoRecover()
 		Expect(reg.ListenAndServe()).To(MatchError(http.ErrServerClosed))
+	}()
+
+	// The Keppel API is served next to the registry, on the registry's own address.
+	front = &http.Server{Addr: registryAddr, Handler: newRegistryFront(keppelAPI), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		defer GinkgoRecover()
+		Expect(front.ListenAndServe()).To(MatchError(http.ErrServerClosed))
 	}()
 
 	Eventually(func(g Gomega) error {
@@ -166,6 +175,7 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 
 var _ = AfterSuite(func(ctx SpecContext) {
 	stop()
+	Expect(front.Shutdown(ctx)).To(Succeed())
 	Expect(reg.Shutdown(ctx)).To(Succeed())
 
 	By("tearing down the test environment")

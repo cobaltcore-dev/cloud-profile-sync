@@ -27,66 +27,60 @@ func TestFilter(t *testing.T) {
 	tests := []struct {
 		name      string
 		images    []ossync.SourceImage
-		tags      map[string]time.Time
 		protected map[string]struct{}
 		want      []string
 	}{
 		{
 			name:   "drops stale unreferenced",
-			images: []ossync.SourceImage{{Version: "1.0.0"}, {Version: "2.0.0"}},
-			tags:   map[string]time.Time{"1.0.0": stale, "2.0.0": fresh},
+			images: []ossync.SourceImage{{Version: "1.0.0", PublishedAt: stale}, {Version: "2.0.0", PublishedAt: fresh}},
 			want:   []string{"2.0.0"},
 		},
 		{
 			name:      "keeps stale but referenced by version",
-			images:    []ossync.SourceImage{{Version: "1.0.0"}},
-			tags:      map[string]time.Time{"1.0.0": stale},
+			images:    []ossync.SourceImage{{Version: "1.0.0", PublishedAt: stale}},
 			protected: map[string]struct{}{"1.0.0": {}},
 			want:      []string{"1.0.0"},
 		},
 		{
 			name: "keeps all backing tags of a referenced clean version",
 			images: []ossync.SourceImage{
-				{Version: "2254.0.0-amd64", CleanVersion: "2254.0.0"},
-				{Version: "2254.0.0-arm64", CleanVersion: "2254.0.0"},
+				{Version: "2254.0.0-amd64", CleanVersion: "2254.0.0", PublishedAt: stale},
+				{Version: "2254.0.0-arm64", CleanVersion: "2254.0.0", PublishedAt: stale},
 			},
-			tags:      map[string]time.Time{"2254.0.0-amd64": stale, "2254.0.0-arm64": stale},
 			protected: map[string]struct{}{"2254.0.0": {}}, // Shoot pins the clean version
 			want:      []string{"2254.0.0-amd64", "2254.0.0-arm64"},
 		},
 		{
 			name: "drops unreferenced backing tags, keeps the one pinned by tag",
 			images: []ossync.SourceImage{
-				{Version: "2254.0.0-amd64", CleanVersion: "2254.0.0"},
-				{Version: "2254.0.0-arm64", CleanVersion: "2254.0.0"},
+				{Version: "2254.0.0-amd64", CleanVersion: "2254.0.0", PublishedAt: stale},
+				{Version: "2254.0.0-arm64", CleanVersion: "2254.0.0", PublishedAt: stale},
 			},
-			tags:      map[string]time.Time{"2254.0.0-amd64": stale, "2254.0.0-arm64": stale},
 			protected: map[string]struct{}{"2254.0.0-amd64": {}},
 			want:      []string{"2254.0.0-amd64"},
 		},
 		{
 			name:   "keeps fresh unreferenced",
-			images: []ossync.SourceImage{{Version: "1.0.0"}},
-			tags:   map[string]time.Time{"1.0.0": fresh},
+			images: []ossync.SourceImage{{Version: "1.0.0", PublishedAt: fresh}},
 			want:   []string{"1.0.0"},
 		},
 		{
-			name:   "keeps version with unknown push time",
+			// Fetch guarantees a publish time; if one is missing anyway, what cannot
+			// be judged is never collected.
+			name:   "keeps version without a publish time",
 			images: []ossync.SourceImage{{Version: "1.0.0"}},
-			tags:   map[string]time.Time{}, // 1.0.0 absent
 			want:   []string{"1.0.0"},
 		},
 		{
 			name:   "exactly at cutoff is kept (not strictly before)",
-			images: []ossync.SourceImage{{Version: "1.0.0"}},
-			tags:   map[string]time.Time{"1.0.0": cutoff},
+			images: []ossync.SourceImage{{Version: "1.0.0", PublishedAt: cutoff}},
 			want:   []string{"1.0.0"},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &Filter{Tags: tc.tags, Protected: tc.protected, Cutoff: cutoff}
+			f := &Filter{Protected: tc.protected, Cutoff: cutoff}
 			got := versions(f.Filter(tc.images))
 			if len(got) != len(tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
@@ -101,11 +95,11 @@ func TestFilter(t *testing.T) {
 }
 
 func TestFilterDoesNotMutateInput(t *testing.T) {
-	images := []ossync.SourceImage{{Version: "1.0.0"}, {Version: "2.0.0"}}
-	f := &Filter{
-		Tags:   map[string]time.Time{"1.0.0": time.Now().Add(-48 * time.Hour)},
-		Cutoff: time.Now().Add(-24 * time.Hour),
+	images := []ossync.SourceImage{
+		{Version: "1.0.0", PublishedAt: time.Now().Add(-48 * time.Hour)},
+		{Version: "2.0.0"},
 	}
+	f := &Filter{Cutoff: time.Now().Add(-24 * time.Hour)}
 	_ = f.Filter(images)
 	if len(images) != 2 || images[0].Version != "1.0.0" || images[1].Version != "2.0.0" {
 		t.Fatalf("input slice was mutated: %v", versions(images))

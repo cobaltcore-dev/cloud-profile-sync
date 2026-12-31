@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/blang/semver/v4"
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
@@ -37,6 +39,9 @@ type SourceImage struct {
 	// OpenStack Glance image UUID) for this version. It is nil for sources whose
 	// images are not region-specific (e.g. OCI).
 	Regions []RegionImage
+	// PublishedAt is when the version was published (registry push time for OCI,
+	// image creation time for Glance). Fetch drops images that have none.
+	PublishedAt time.Time
 	// Classification is the lifecycle state of the image version. Nil means unset (supported).
 	Classification *gardenerv1beta1.VersionClassification
 	// ExpirationDate is the date after which the version should no longer be used.
@@ -46,6 +51,12 @@ type SourceImage struct {
 	// CloudProfile is normally preserved, but for a ForceExpire image the earlier
 	// of the two wins, so the version expires no later than ExpirationDate.
 	ForceExpire bool
+}
+
+// NormalizeTag converts a registry tag into SourceImage.Version form (helm
+// convention: "_" -> "+").
+func NormalizeTag(tag string) string {
+	return strings.ReplaceAll(tag, "_", "+")
 }
 
 // EarliestTime returns the earlier of two optional timestamps. A nil value means
@@ -92,6 +103,15 @@ type Provider interface {
 // no I/O and is applied inside Fetch after the versions are validated and sorted.
 type VersionFilter interface {
 	Filter(images []SourceImage) []SourceImage
+}
+
+// LogFilterStep logs how many versions a pipeline step let through, with the
+// same keys for every step: step, before, after and removed. Callers add
+// step-specific details.
+func LogFilterStep(log logr.Logger, step string, before, after int, keysAndValues ...any) {
+	log.Info("applied filter step", append([]any{
+		"step", step, "before", before, "after", after, "removed", before - after,
+	}, keysAndValues...)...)
 }
 
 // TagFilter decides, from a registry tag alone, whether a source should fetch
@@ -141,8 +161,10 @@ func validateImageVersions(log logr.Logger, versions []SourceImage) []SourceImag
 }
 
 type ImageUpdater struct {
-	Log                 logr.Logger
-	Source              Source
+	Log    logr.Logger
+	Source Source
+	// Enrichers fill in what the source did not provide, in order.
+	Enrichers           []Enricher
 	Provider            Provider
 	ImageName           string
 	EnableCapabilities  bool
@@ -180,9 +202,19 @@ func buildInPlaceUpdates(supported bool, minVersionForUpdate *string) *gardenerv
 func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 	sourceImages, err := iu.Source.GetVersions(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve image versions from OCI registry: %w", err)
+		return nil, fmt.Errorf("failed to retrieve image versions from source: %w", err)
 	}
+	fetched := len(sourceImages)
 	sourceImages = validateImageVersions(iu.Log, sourceImages)
+	LogFilterStep(iu.Log, "validation", fetched, len(sourceImages), "image", iu.ImageName)
+	sourceImages, err = iu.enrich(ctx, sourceImages)
+	if err != nil {
+		return nil, err
+	}
+	sourceImages, err = iu.dropUndated(sourceImages)
+	if err != nil {
+		return nil, err
+	}
 	if iu.MinVersionForUpdate == nil && slices.ContainsFunc(sourceImages, func(si SourceImage) bool {
 		return si.SupportInPlaceUpdate
 	}) {
@@ -199,7 +231,9 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 		return cmp.Compare(a.Version, b.Version)
 	})
 	if iu.Filter != nil {
+		before := len(sourceImages)
 		sourceImages = iu.Filter.Filter(sourceImages)
+		LogFilterStep(iu.Log, "garbage-collection", before, len(sourceImages), "image", iu.ImageName)
 	}
 	return sourceImages, nil
 }

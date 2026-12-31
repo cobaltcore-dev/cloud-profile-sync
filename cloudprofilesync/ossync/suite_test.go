@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/registry"
@@ -29,8 +31,18 @@ type MockSource struct {
 	images []ossync.SourceImage
 }
 
+// mockPublishedAt is the publish time the mock gives the images that have none:
+// Fetch drops undated images, and most specs are not about dates.
+var mockPublishedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
 func (m *MockSource) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
-	return m.images, nil
+	images := slices.Clone(m.images)
+	for i := range images {
+		if images[i].PublishedAt.IsZero() {
+			images[i].PublishedAt = mockPublishedAt
+		}
+	}
+	return images, nil
 }
 
 type MockProvider struct{}

@@ -203,10 +203,14 @@ func (g *Glance) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) 
 					CleanVersion:  img.CleanVersion,
 					Architectures: img.Architectures,
 					Capabilities:  img.Capabilities,
+					PublishedAt:   img.PublishedAt,
 				}
 				imagesByVersion[img.Version] = entry
 			}
 			entry.Regions = append(entry.Regions, img.Regions...)
+			if img.PublishedAt.Before(entry.PublishedAt) {
+				entry.PublishedAt = img.PublishedAt
+			}
 			for _, r := range img.Regions {
 				allRegions[r.Region] = struct{}{}
 			}
@@ -225,8 +229,12 @@ func (g *Glance) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) 
 		versions = append(versions, *img)
 	}
 
+	g.log.Info("collected Glance versions", "regions", len(g.params.Regions), "failedRegions", len(skipped), "versions", len(versions))
+
 	if g.params.RequireAllRegions {
+		before := len(versions)
 		versions = g.filterRequireRegions(versions, allRegions)
+		ossync.LogFilterStep(g.log, "require-all-regions", before, len(versions), "queriedRegions", len(allRegions))
 	}
 
 	slices.SortFunc(versions, func(a, b ossync.SourceImage) int {
@@ -237,12 +245,14 @@ func (g *Glance) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) 
 		// Clamp both bounds so an offset that runs past the available versions
 		// never slices out of range. A keepLatest of 0 keeps everything after
 		// the offset.
+		before := len(versions)
 		lo := min(g.offset, len(versions))
 		hi := len(versions)
 		if g.keepLatest > 0 {
 			hi = min(lo+g.keepLatest, len(versions))
 		}
 		versions = versions[lo:hi]
+		ossync.LogFilterStep(g.log, "keep-latest", before, len(versions), "keepLatest", g.keepLatest, "versionOffset", g.offset)
 	}
 
 	supported := gardenerv1beta1.ClassificationSupported
@@ -327,6 +337,7 @@ func (g *Glance) discoverRegion(ctx context.Context, region string) ([]ossync.So
 			// TODO: derive architecture from namePrefix when arm64 Glance images are added.
 			Capabilities: gardenerv1beta1.Capabilities{ossync.ArchitectureCapability: []string{"amd64"}},
 			Regions:      []ossync.RegionImage{{Region: region, ID: img.ID}},
+			PublishedAt:  img.CreatedAt,
 		})
 	}
 	return found, nil

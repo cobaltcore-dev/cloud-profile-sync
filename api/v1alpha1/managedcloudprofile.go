@@ -102,9 +102,18 @@ type SecretReference struct {
 	Key string `json:"key"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.source.oci) || (has(self.enrichment) && size(self.enrichment) > 0)",message="an OCI source needs at least one enrichment: it supplies the publish time of the images"
 type MachineImageUpdate struct {
 	// Source contains configuration for a source for machine images.
 	Source MachineImageUpdateSource `json:"source"`
+
+	// Enrichment lists where additional data about each image, such as its
+	// publish time, comes from. The entries are asked in order and the first one
+	// that knows an image decides. An OCI source needs at least one entry; a
+	// Glance source dates its images itself.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Enrichment []EnrichmentConfig `json:"enrichment,omitempty"`
 
 	// Provider contains configuration for a provider for machine images.
 	Provider MachineImageUpdateProvider `json:"provider"`
@@ -175,7 +184,23 @@ type MachineImageConfig struct {
 	// +kubebuilder:validation:items:Pattern=`^((\*|0|[1-9][0-9]{0,8})(\.(\*|0|[1-9][0-9]{0,8})){0,2}|(>=|<)(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8}))( ((\*|0|[1-9][0-9]{0,8})(\.(\*|0|[1-9][0-9]{0,8})){0,2}|(>=|<)(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})))*$`
 	AllowedVersionPatterns []string `json:"allowedVersionPatterns,omitempty"`
 
-	// Classification is added in #1594.
+	// Classification tunes how source versions are staged and classified.
+	// +optional
+	Classification *ClassificationConfig `json:"classification,omitempty"`
+}
+
+// ClassificationConfig controls the staging and lifecycle classification of
+// source versions for a single machine image.
+type ClassificationConfig struct {
+	// StabilizationPeriod is the minimum time a version must have existed in the
+	// source registry before it enters the CloudProfile. Age is measured from the
+	// version's publish time (registry push timestamp). Versions that are younger
+	// are withheld; versions already referenced by a Shoot are never withheld.
+	// A version without a known publish time is withheld while this is set.
+	// Unset or zero disables the delay.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
+	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
 }
 
 // ImageFilter defines admission criteria for source images.
@@ -288,6 +313,36 @@ type OCI struct {
 	// absence produces CapabilityName: [false].
 	// +optional
 	FeatureToCapabilityMap map[string]string `json:"featureToCapabilityMap,omitempty"`
+}
+
+// EnrichmentConfig is one provider of additional data about the images of a
+// machine image update, such as the publish time. It is named by the block that
+// is set.
+// +kubebuilder:validation:XValidation:rule="has(self.keppel)",message="an enrichment needs a provider: keppel"
+type EnrichmentConfig struct {
+	// Keppel reads push times from the Keppel API.
+	// +optional
+	Keppel *KeppelEnrichment `json:"keppel,omitempty"`
+}
+
+// KeppelEnrichment configures reading push times from the Keppel API.
+type KeppelEnrichment struct {
+	// APIHost is the hostname[:port] serving the Keppel API. Name a regional host
+	// that holds the full copy: replicas report later push times and a global
+	// host may not serve the API.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`
+	APIHost string `json:"apiHost"`
+
+	// Repository is the repository whose push times are read, as
+	// <account>/<repository-path>.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern=`^[^/]+/.+$`
+	Repository string `json:"repository"`
+
+	// Insecure speaks plain HTTP to the Keppel API.
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
 }
 
 type MachineImageUpdateProvider struct {
