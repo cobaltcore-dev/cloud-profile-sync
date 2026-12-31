@@ -62,7 +62,7 @@ func setGC(mcp *v1alpha1.ManagedCloudProfile, cfg *v1alpha1.GarbageCollectionCon
 }
 
 // referencingShoot returns a Shoot whose single worker pool uses the given
-// machine image version from the named CloudProfile.
+// version of the named machine image from the named CloudProfile.
 func referencingShoot(name, cloudProfile, imageName, version string) *gardenerv1beta1.Shoot {
 	return &gardenerv1beta1.Shoot{
 		Name:      name,
@@ -694,6 +694,48 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.1.0.0"}}, "allowedVersionPatterns"),
 		Entry("allowlist pattern with a leading zero",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"02150.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist entry with an invalid second term",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 2150.x"}}, "allowedVersionPatterns"),
+		Entry("allowlist entry with an unsupported operator in the second term",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0 <=2200.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound with a wildcard",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2200.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound with an omitted component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2200.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound that is not a version",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<"}}, "allowedVersionPatterns"),
+		Entry("allowlist <= operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<=2200.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist upper bound too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<99999999999999999999.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist entry with a double space between terms",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14.0  2150.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist entry with a trailing space",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2150.* "}}, "allowedVersionPatterns"),
+		Entry("allowlist entry with a leading space",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{" 2150.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist component too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=99999999999999999999.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist glob component too large to parse",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"1234567890.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist with the unsupported > operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.14.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a trailing wildcard",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.14.*"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with an omitted component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">=2150.14"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with only a major",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a wildcard major",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">*"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with a wildcard before a fixed component",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.*.3"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison with too many components",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">2150.1.0.0"}}, "allowedVersionPatterns"),
+		Entry("allowlist comparison without a version",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{">="}}, "allowedVersionPatterns"),
+		Entry("allowlist with an unsupported operator",
+			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"<2150"}}, "allowedVersionPatterns"),
 		Entry("empty allowlist pattern",
 			&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{""}}, "allowedVersionPatterns"),
 		Entry("blocked version that is not a semantic version",
@@ -709,8 +751,10 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp.Name = "test-oci-valid-config"
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{ociUpdateWithConfig(&v1alpha1.MachineImageConfig{
-			BlockedVersions:        []string{"2150.10.0", "1.0.1+abc", "1.0.1_abc", "1890.0.0-sci-usi", "1.2.3-rc.1+build.5"},
-			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*"},
+			BlockedVersions: []string{"2150.10.0", "1.0.1+abc", "1.0.1_abc", "1890.0.0-sci-usi", "1.2.3-rc.1+build.5"},
+			AllowedVersionPatterns: []string{"2150", "2150.*", "2150.1.0", "*.*.*", "*", "0.*", ">=2150.14.0", ">=2150.14.3", ">=0.0.0",
+				">=2150.14.0 2150.*", "2150.* *.14.*", ">=2150.14.0 >=2150.15.0 2150.*",
+				"<2200.0.0", "<0.0.0", ">=2150.14.0 <2200.0.0", "<2200.0.0 >=2150.14.0 2150.*"},
 		})}
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
@@ -1423,6 +1467,35 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		)
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+	})
+
+	It("skips the manifests of tags the allowlist excludes, except Shoot-referenced ones", func(ctx SpecContext) {
+		const repository = "account/tag-filter"
+		for _, tag := range []string{"2254.0.0", "2428.0.0", "2150.1.0"} {
+			pushImage(ctx, repository, tag, nil)
+		}
+		manifestRequests.forget(repository)
+
+		update := ociUpdateWithConfig(&v1alpha1.MachineImageConfig{AllowedVersionPatterns: []string{"2254.*"}})
+		update.Source.OCI.Repository = repository
+		update.Enrichment = keppelEnrichment(repository)
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = "test-oci-tag-filter"
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+		shoot := referencingShoot("tag-filter-shoot", mcp.Name, "the-image", "2150.1.0")
+		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
+
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+
+		Expect(manifestRequests.requested(repository, "2254.0.0")).To(BeTrue(), "allowed")
+		Expect(manifestRequests.requested(repository, "2150.1.0")).To(BeTrue(), "excluded but Shoot-referenced")
+		Expect(manifestRequests.requested(repository, "2428.0.0")).To(BeFalse(), "not allowlisted")
+
+		Expect(k8sClient.Delete(ctx, shoot)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, getCloudProfile(ctx, mcp.Name))).To(Succeed())
 	})
 
 	It("reports failure when GC version listing errors occur", func(ctx SpecContext) {

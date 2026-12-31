@@ -114,6 +114,17 @@ func LogFilterStep(log logr.Logger, step string, before, after int, keysAndValue
 	}, keysAndValues...)...)
 }
 
+// TagFilter decides, from a registry tag alone, whether a source should fetch
+// the tag's manifest. It lets a source skip tags that would be excluded anyway
+// (e.g. by the blocklist/allowlist) before paying for the per-tag network
+// round trip. It is pure and must be conservative: when it cannot judge a tag it
+// returns true, because the version filter applied after the fetch remains
+// authoritative.
+type TagFilter interface {
+	// Keep reports whether the manifest for tag should be fetched.
+	Keep(tag string) bool
+}
+
 func validateImageVersions(log logr.Logger, versions []SourceImage) []SourceImage {
 	filtered := make([]SourceImage, 0, len(versions))
 	for _, version := range versions {

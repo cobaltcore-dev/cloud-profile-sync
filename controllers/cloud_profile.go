@@ -193,8 +193,16 @@ func (r *Reconciler) prepareMachineImageUpdate(
 			return nil, nil, nil, err
 		}
 	}
-	// The source logger carries the image name, like the pipeline steps do.
-	source, err := r.selectSource(ctx, log.WithValues("image", update.ImageName), update.Source)
+	lifecycle, err := ossync.NewImageLifecycle(log, update.Config, update.ImageName,
+		referencedVersions(shoots, mcp.Name, update.ImageName), time.Now())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// The lifecycle's tag filter lets the source skip excluded tags before
+	// fetching their manifests; FilterByBlocklist below remains authoritative.
+	// The source logs without knowing which machine image it serves, so give it
+	// a logger that carries the image name.
+	source, err := r.selectSource(ctx, log.WithValues("image", update.ImageName), update.Source, lifecycle.TagFilter())
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -224,14 +232,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		MinVersionForUpdate: update.MinVersionForUpdate,
 		UpdateStrategy:      update.UpdateStrategy,
 		Filter:              gcFilter,
-	}
-
-	lifecycle := ossync.ImageLifecycle{
-		Log:        log,
-		Config:     update.Config,
-		ImageName:  update.ImageName,
-		Referenced: referencedVersions(shoots, mcp.Name, update.ImageName),
-		Now:        time.Now(),
 	}
 
 	sourceImages, err := updater.Fetch(ctx)

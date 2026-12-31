@@ -51,12 +51,17 @@ spec:
       # blockedVersions excludes exact semantic versions even if present in the source.
       blockedVersions:
       - "2428.0.0"
-      # allowedVersionPatterns, when non-empty, keeps only versions matching at
-      # least one glob-style pattern. "*" matches any value at that semantic
-      # version component; omitted trailing components default to "*".
-      # "2150.*" means major 2150, any minor/patch.
+      # allowedVersionPatterns, when non-empty, keeps only versions that match at
+      # least one entry (entries are ORed). An entry is one or more terms separated
+      # by a space, and a version must match every term (terms are ANDed).
+      # A term is a glob or a bound. In a glob "*" matches any value at that
+      # semantic version component and omitted trailing components default to "*"
+      # ("2150.*" means major 2150, any minor/patch). A bound is ">=" (inclusive
+      # lower bound) or "<" (exclusive upper bound) followed by a complete
+      # major.minor.patch version, with no wildcards.
       allowedVersionPatterns:
-      - "2150.*"
+      - ">=2150.14.0 <2200.0.0" # from 2150.14.0 up to, but not including, 2200.0.0
+      - ">=2262.0.0 2262.*"     # OR 2262.x from 2262.0.0 on
   garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
     enabled: true
     maxAge: 168h
@@ -67,6 +72,13 @@ A version excluded by `config` (blocked, or not matching a non-empty
 references it, it is kept instead, marked `deprecated` with `expirationDate` set
 to the time of the reconcile, so Gardener treats it as expired and force-migrates
 the Shoots at their next maintenance window.
+
+For OCI sources, `config` is also applied to the registry tags *before* their
+manifests are fetched, so tags that would be excluded are never pulled. A tag is
+judged by its semantic version prefix (for example `2254.0.0` for the tag
+`2254.0.0-baremetal-sci-usi-amd64`). Tags that are not valid semver, and tags
+referenced by a Shoot, are always fetched; the exclusion rules above are then
+applied to the fetched images as usual.
 
 If `config` removes every version for an image (for example, blocking the only
 supported version, or an allowlist that matches nothing), the image is left

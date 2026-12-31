@@ -66,7 +66,7 @@ var _ = Describe("OCISource", func() {
 			Registry:   registryAddr,
 			Repository: "repo",
 			Insecure:   true,
-		}, nil, nil)
+		}, nil)
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -120,7 +120,7 @@ var _ = Describe("OCISource", func() {
 		}, map[string]string{
 			"vhost":   "vhost",
 			"_usidev": "usidev",
-		}, nil)
+		})
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -171,7 +171,7 @@ var _ = Describe("OCISource", func() {
 		}, map[string]string{
 			"vhost":   "vhost",
 			"_usidev": "usidev",
-		}, nil)
+		})
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -217,7 +217,7 @@ var _ = Describe("OCISource", func() {
 		}, map[string]string{
 			"vhost":   "vhost",
 			"_usidev": "usidev",
-		}, nil)
+		})
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -260,7 +260,7 @@ var _ = Describe("OCISource", func() {
 			Registry:   registryAddr,
 			Repository: "repo-legacy",
 			Insecure:   true,
-		}, nil, nil)
+		}, nil)
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -309,7 +309,7 @@ var _ = Describe("OCISource", func() {
 			Registry:   registryAddr,
 			Repository: "repo-missing-arch",
 			Insecure:   true,
-		}, nil, nil)
+		}, nil)
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -346,7 +346,7 @@ var _ = Describe("OCISource", func() {
 			Registry:   registryAddr,
 			Repository: "repo-usi-no-caps",
 			Insecure:   true,
-		}, nil, nil)
+		}, nil)
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -384,7 +384,7 @@ var _ = Describe("OCISource", func() {
 			Registry:   registryAddr,
 			Repository: "repo-clean-version-no-caps",
 			Insecure:   true,
-		}, nil, nil)
+		}, nil)
 		Expect(err).To(Succeed())
 		versions, err := oci.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -414,7 +414,7 @@ var _ = Describe("OCISource", func() {
 		Expect(repo.Push(ctx, ocispec.DescriptorEmptyJSON, strings.NewReader("{}"))).To(Succeed())
 		Expect(repo.PushReference(ctx, indexDesc, bytes.NewReader(indexBlob), "7.0.0")).To(Succeed())
 
-		o, err := newTestOCI(ocirepo.Params{Registry: registryAddr, Repository: "repo-no-usi", Insecure: true}, nil, nil)
+		o, err := oci.NewOCI(ocirepo.Params{Registry: registryAddr, Repository: "repo-no-usi", Insecure: true}, 4, logr.Discard(), nil, nil, nil)
 		Expect(err).To(Succeed())
 		versions, err := o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -440,7 +440,7 @@ var _ = Describe("OCISource", func() {
 		Expect(repo.Push(ctx, ocispec.DescriptorEmptyJSON, strings.NewReader("{}"))).To(Succeed())
 		Expect(repo.PushReference(ctx, noArchDesc, bytes.NewReader(noArchBlob), "2.0.0")).To(Succeed())
 
-		o, err := newTestOCI(ocirepo.Params{Registry: registryAddr, Repository: "repo-all-bad", Insecure: true}, nil, nil)
+		o, err := oci.NewOCI(ocirepo.Params{Registry: registryAddr, Repository: "repo-all-bad", Insecure: true}, 4, logr.Discard(), nil, nil, nil)
 		Expect(err).To(Succeed())
 		_, err = o.GetVersions(ctx)
 		Expect(err).To(MatchError(ContainSubstring("all 2 tags were skipped")))
@@ -469,7 +469,7 @@ var _ = Describe("OCI imageFilter", func() {
 		pushImage(ctx, repo, "1.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_pxe", "version": "1.0.0"})
 		pushImage(ctx, repo, "2.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_usi", "version": "2.0.0"})
 
-		o, err := newTestOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-nil", Insecure: true}, nil, nil)
+		o, err := oci.NewOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-nil", Insecure: true}, 4, logr.Discard(), nil, nil, nil)
 		Expect(err).To(Succeed())
 		versions, err := o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -485,7 +485,7 @@ var _ = Describe("OCI imageFilter", func() {
 		pushImage(ctx, repo, "3.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,_usi,vhost", "version": "3.0.0"})
 
 		filter := &v1alpha1.ImageFilter{RequiredFeatureSetValues: []string{"scibase", "_usi"}}
-		o, err := newTestOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-required", Insecure: true}, nil, filter)
+		o, err := oci.NewOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-required", Insecure: true}, 4, logr.Discard(), nil, filter, nil)
 		Expect(err).To(Succeed())
 		versions, err := o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -507,7 +507,7 @@ var _ = Describe("OCI imageFilter", func() {
 		log := funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{}).WithValues("image", "gardenlinux")
 		params := ocirepo.Params{Registry: registryAddr, Repository: "filter-logged", Insecure: true}
 		filter := &v1alpha1.ImageFilter{RequiredFeatureSetValues: []string{"_usi"}}
-		o, err := oci.NewOCI(params, 4, log, nil, filter)
+		o, err := oci.NewOCI(params, 4, log, nil, filter, nil)
 		Expect(err).To(Succeed())
 		versions, err := o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -538,7 +538,7 @@ var _ = Describe("OCI imageFilter", func() {
 		log := funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{Verbosity: 1})
 		params := ocirepo.Params{Registry: registryAddr, Repository: "filter-excluded", Insecure: true}
 		filter := &v1alpha1.ImageFilter{RequiredFeatureSetValues: []string{"_usi"}}
-		o, err := oci.NewOCI(params, 4, log, nil, filter)
+		o, err := oci.NewOCI(params, 4, log, nil, filter, nil)
 		Expect(err).To(Succeed())
 		_, err = o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -557,7 +557,7 @@ var _ = Describe("OCI imageFilter", func() {
 		var logged []string
 		log := funcr.New(func(prefix, args string) { logged = append(logged, prefix+args) }, funcr.Options{})
 		params := ocirepo.Params{Registry: registryAddr, Repository: "filter-unlogged", Insecure: true}
-		o, err := oci.NewOCI(params, 4, log, nil, nil)
+		o, err := oci.NewOCI(params, 4, log, nil, nil, nil)
 		Expect(err).To(Succeed())
 		_, err = o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -572,7 +572,7 @@ var _ = Describe("OCI imageFilter", func() {
 		pushImage(ctx, repo, "2.0.0", map[string]string{"architecture": "amd64", "feature_set": "scibase,capi", "version": "2.0.0"})
 
 		filter := &v1alpha1.ImageFilter{RequiredFeatureSetValues: []string{"_usi"}}
-		o, err := newTestOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-none", Insecure: true}, nil, filter)
+		o, err := oci.NewOCI(ocirepo.Params{Registry: registryAddr, Repository: "filter-none", Insecure: true}, 4, logr.Discard(), nil, filter, nil)
 		Expect(err).To(Succeed())
 		versions, err := o.GetVersions(ctx)
 		Expect(err).To(Succeed())
@@ -594,7 +594,7 @@ var _ = Describe("OCI imageFilter", func() {
 				}
 			}))
 			DeferCleanup(srv.Close)
-			o, err := oci.NewOCI(ocirepo.Params{Registry: strings.TrimPrefix(srv.URL, "http://"), Repository: "account/empty", Insecure: true}, 4, logr.Discard(), nil, nil)
+			o, err := oci.NewOCI(ocirepo.Params{Registry: strings.TrimPrefix(srv.URL, "http://"), Repository: "account/empty", Insecure: true}, 4, logr.Discard(), nil, nil, nil)
 			Expect(err).To(Succeed())
 			versions, err := o.GetVersions(ctx)
 			Expect(err).To(MatchError(ContainSubstring("all 0 tags were skipped")))
@@ -604,6 +604,6 @@ var _ = Describe("OCI imageFilter", func() {
 })
 
 // newTestOCI builds an OCI source for the test registry.
-func newTestOCI(params ocirepo.Params, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (*oci.OCI, error) {
-	return oci.NewOCI(params, 4, logr.Discard(), featureToCapabilityMap, imageFilter)
+func newTestOCI(params ocirepo.Params, featureToCapabilityMap map[string]string) (*oci.OCI, error) {
+	return oci.NewOCI(params, 4, logr.Discard(), featureToCapabilityMap, nil, nil)
 }

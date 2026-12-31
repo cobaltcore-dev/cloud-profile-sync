@@ -27,10 +27,13 @@ import (
 )
 
 // selectSource constructs the machine image Source configured on the update.
-func (r *Reconciler) selectSource(ctx context.Context, log logr.Logger, src v1alpha1.MachineImageUpdateSource) (ossync.Source, error) {
+//
+// tagFilter, when non-nil, lets an OCI source skip tags before fetching their
+// manifests. Sources without a tag listing stage ignore it.
+func (r *Reconciler) selectSource(ctx context.Context, log logr.Logger, src v1alpha1.MachineImageUpdateSource, tagFilter ossync.TagFilter) (ossync.Source, error) {
 	switch {
 	case src.OCI != nil:
-		return r.newOCISource(ctx, log, src.OCI)
+		return r.newOCISource(ctx, log, src.OCI, tagFilter)
 	case src.Glance != nil:
 		return r.newGlanceSource(ctx, log, src.Glance)
 	default:
@@ -38,7 +41,7 @@ func (r *Reconciler) selectSource(ctx context.Context, log logr.Logger, src v1al
 	}
 }
 
-func (r *Reconciler) newOCISource(ctx context.Context, log logr.Logger, src *v1alpha1.OCI) (ossync.Source, error) {
+func (r *Reconciler) newOCISource(ctx context.Context, log logr.Logger, src *v1alpha1.OCI, tagFilter ossync.TagFilter) (ossync.Source, error) {
 	password, err := r.getCredential(ctx, src.Password)
 	if err != nil {
 		return nil, err
@@ -50,10 +53,12 @@ func (r *Reconciler) newOCISource(ctx context.Context, log logr.Logger, src *v1a
 		Password:   string(password),
 		Insecure:   src.Insecure,
 	}
-	source, err := oci.NewOCI(params, 1, log, src.FeatureToCapabilityMap, src.ImageFilter)
+
+	source, err := oci.NewOCI(params, 1, log, src.FeatureToCapabilityMap, src.ImageFilter, tagFilter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize OCI source: %w", err)
 	}
+
 	return source, nil
 }
 

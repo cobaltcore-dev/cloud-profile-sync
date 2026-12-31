@@ -71,9 +71,12 @@ type OCI struct {
 	sema                   *semaphore.Weighted
 	featureToCapabilityMap map[string]string
 	imageFilter            *v1alpha1.ImageFilter
+	tagFilter              ossync.TagFilter
 }
 
-func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter) (*OCI, error) {
+// NewOCI creates an OCI source. tagFilter, when non-nil, is consulted for every
+// listed tag before its manifest is fetched; tags it rejects are never pulled.
+func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCapabilityMap map[string]string, imageFilter *v1alpha1.ImageFilter, tagFilter ossync.TagFilter) (*OCI, error) {
 	repo, err := ocirepo.New(params)
 	if err != nil {
 		return nil, err
@@ -84,6 +87,7 @@ func NewOCI(params ocirepo.Params, parallel int64, log logr.Logger, featureToCap
 		sema:                   semaphore.NewWeighted(parallel),
 		featureToCapabilityMap: featureToCapabilityMap,
 		imageFilter:            imageFilter,
+		tagFilter:              tagFilter,
 	}
 
 	return o, nil
@@ -98,7 +102,27 @@ func (o *OCI) GetVersions(ctx context.Context) ([]ossync.SourceImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	o.log.V(1).Info("listed OCI tags, fetching manifests", "registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository, "tags", len(tags))
+	o.log.V(1).Info("listed OCI tags", "registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository, "tags", len(tags))
+
+	// Drop tags the tag filter rejects before any manifest is pulled.
+	if o.tagFilter != nil {
+		candidates := make([]string, 0, len(tags))
+		for _, tag := range tags {
+			if o.tagFilter.Keep(tag) {
+				candidates = append(candidates, tag)
+			}
+		}
+		excluded := len(tags) - len(candidates)
+		o.log.V(1).Info("filtered OCI tags before fetching manifests", "tags", len(tags), "excluded", excluded, "remaining", len(candidates))
+		tags = candidates
+		if len(tags) == 0 && excluded > 0 {
+			// Everything was excluded on purpose; this is not a registry problem,
+			// but say so, since no image will reach the version filter to log it.
+			o.log.Info("all OCI tags were excluded by the blocklist/allowlist before fetching manifests; nothing to sync",
+				"registry", o.repo.Reference.Registry, "repository", o.repo.Reference.Repository, "tags", excluded)
+			return nil, nil
+		}
+	}
 
 	out := make(chan Result[collectedImage])
 	for _, tag := range tags {

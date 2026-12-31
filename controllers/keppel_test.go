@@ -90,6 +90,17 @@ func (k *testKeppel) fail(repository string) {
 	})
 }
 
+// forget drops what was recorded for repository, such as the pushes that set it up.
+func (l *manifestLog) forget(repository string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key := range l.tags {
+		if strings.HasPrefix(key, repository+":") {
+			delete(l.tags, key)
+		}
+	}
+}
+
 // requested reports whether the API was asked for the repository.
 func (k *testKeppel) requested(repository string) bool {
 	k.mu.Lock()
@@ -196,8 +207,47 @@ func newRegistryFront(keppel http.Handler) http.Handler {
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: registryBackendAddr})
 	mux := http.NewServeMux()
 	mux.Handle("/keppel/", keppel)
-	mux.Handle("/", proxy)
+	mux.Handle("/", manifestRequests.record(proxy))
 	return mux
+}
+
+// manifestRequests records the tags whose manifest the registry was asked for.
+var manifestRequests = &manifestLog{}
+
+type manifestLog struct {
+	mu   sync.Mutex
+	tags map[string]struct{} // "<repository>:<tag>"
+}
+
+func (l *manifestLog) record(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if repo, tag, ok := parseManifestPath(r.URL.Path); ok {
+			l.mu.Lock()
+			if l.tags == nil {
+				l.tags = map[string]struct{}{}
+			}
+			l.tags[repo+":"+tag] = struct{}{}
+			l.mu.Unlock()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requested reports whether the manifest of tag in repository was requested.
+func (l *manifestLog) requested(repository, tag string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.tags[repository+":"+tag]
+	return ok
+}
+
+// parseManifestPath splits /v2/<repository>/manifests/<reference>.
+func parseManifestPath(path string) (repository, reference string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/v2/")
+	if !found {
+		return "", "", false
+	}
+	return strings.CutLast(rest, "/manifests/")
 }
 
 // pushImage pushes an image index tagged tag to repository of the test registry.
