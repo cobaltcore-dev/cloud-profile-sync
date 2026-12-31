@@ -598,16 +598,16 @@ spec:
                 - type
                 type: object
               garbageCollection:
-                description: GarbageCollection contains configuration for automated
-                  garbage collection
+                description: |-
+                  GarbageCollection is deprecated and ignored: use the machine image
+                  classification.maxSupportedAge instead. It is kept so that existing objects
+                  still apply.
                 properties:
                   enabled:
-                    description: Enabled toggles garbage collection for this image.
+                    description: Enabled is ignored.
                     type: boolean
                   maxAge:
-                    description: |-
-                      MaxAge defines the maximum age for images to keep. Images older than
-                      now - MaxAge are eligible for deletion.
+                    description: MaxAge is ignored.
                     type: string
                     x-kubernetes-validations:
                     - message: maxAge must not be negative
@@ -752,6 +752,16 @@ spec:
                           description: Classification tunes how source versions are
                             staged and classified.
                           properties:
+                            maxSupportedAge:
+                              description: |-
+                                MaxSupportedAge is how long a version stays usable:
+                                expirationDate = publishTime + stabilizationPeriod + maxSupportedAge.
+                                An expired version is removed, unless a Shoot still uses it (it is then kept
+                                as deprecated). Unset defaults to 4320h (6 months).
+                              type: string
+                              x-kubernetes-validations:
+                              - message: maxSupportedAge must be positive
+                                rule: duration(self) > duration('0s')
                             stabilizationPeriod:
                               description: |-
                                 StabilizationPeriod is the minimum time a version must have existed in the

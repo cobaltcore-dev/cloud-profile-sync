@@ -340,6 +340,62 @@ var _ = Describe("ImageUpdater", func() {
 			))
 		})
 
+		It("writes supported only on the clean version, not on its flavor tags", func(ctx SpecContext) {
+			// Gardener rejects two explicit "supported" versions with the same major.minor.
+			supported := gardencorev1beta1.ClassificationSupported
+			deprecated := gardencorev1beta1.ClassificationDeprecated
+			flavor := func(version, clean, featureSet string, c *gardencorev1beta1.VersionClassification) ossync.SourceImage {
+				return ossync.SourceImage{
+					Version:        version,
+					CleanVersion:   clean,
+					Architectures:  []string{"amd64"},
+					Capabilities:   gardencorev1beta1.Capabilities{"architecture": {"amd64"}, "feature_set": {featureSet}},
+					Classification: c,
+				}
+			}
+			mockSource.images = []ossync.SourceImage{
+				flavor("2254.1.0-baremetal-sci-usi-amd64", "2254.1.0", "sci", &supported),
+				flavor("2254.1.0-baremetal-scibase-usi-amd64", "2254.1.0", "scibase", &supported),
+				flavor("2254.0.0-baremetal-sci-usi-amd64", "2254.0.0", "sci", &deprecated),
+			}
+			updater := ossync.ImageUpdater{
+				Log:                GinkgoLogr,
+				Source:             &mockSource,
+				ImageName:          "test",
+				EnableCapabilities: true,
+			}
+			cpSpec := cpSpecWithCaps()
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+
+			got := map[string]*gardencorev1beta1.VersionClassification{}
+			for _, v := range cpSpec.MachineImages[0].Versions {
+				got[v.Version] = v.Classification //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			}
+			Expect(got).To(HaveLen(5))
+			Expect(got["2254.1.0"]).To(HaveValue(Equal(supported)))
+			Expect(got["2254.1.0-baremetal-sci-usi-amd64"]).To(BeNil())
+			Expect(got["2254.1.0-baremetal-scibase-usi-amd64"]).To(BeNil())
+			Expect(got["2254.0.0"]).To(HaveValue(Equal(deprecated)))
+			Expect(got["2254.0.0-baremetal-sci-usi-amd64"]).To(HaveValue(Equal(deprecated)))
+		})
+
+		It("keeps supported on a tag that is the clean version", func(ctx SpecContext) {
+			supported := gardencorev1beta1.ClassificationSupported
+			mockSource.images = []ossync.SourceImage{{
+				Version:        "2254.0.0",
+				CleanVersion:   "2254.0.0",
+				Architectures:  []string{"amd64"},
+				Capabilities:   gardencorev1beta1.Capabilities{"architecture": {"amd64"}, "feature_set": {"sci"}},
+				Classification: &supported,
+			}}
+			updater := ossync.ImageUpdater{Log: GinkgoLogr, Source: &mockSource, ImageName: "test", EnableCapabilities: true}
+			cpSpec := cpSpecWithCaps()
+			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
+
+			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(1))
+			Expect(cpSpec.MachineImages[0].Versions[0].Classification).To(HaveValue(Equal(supported))) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+		})
+
 		It("accumulates multiple flavors under the same clean version entry", func(ctx SpecContext) {
 			mockSource.images = []ossync.SourceImage{
 				{
@@ -687,43 +743,8 @@ var _ = Describe("ImageUpdater", func() {
 		})
 	})
 
-	Describe("VersionFilter applied in Fetch", func() {
-		It("removes images rejected by the filter before Apply sees them", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{
-				{Version: "1.0.0", Architectures: []string{"amd64"}},
-				{Version: "2.0.0", Architectures: []string{"amd64"}},
-			}
-			filtered := &captureFilter{drop: "1.0.0"}
-			updater := ossync.ImageUpdater{
-				Log:       logr.Discard(),
-				Source:    &mockSource,
-				ImageName: "test",
-				Filter:    filtered,
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			versions := cpSpec.MachineImages[0].Versions
-			Expect(versions).To(HaveLen(1))
-			Expect(versions[0].Version).To(Equal("2.0.0"))
-		})
-
-		It("passes all images through when Filter is nil", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{
-				{Version: "1.0.0", Architectures: []string{"amd64"}},
-				{Version: "2.0.0", Architectures: []string{"amd64"}},
-			}
-			updater := ossync.ImageUpdater{
-				Log:       logr.Discard(),
-				Source:    &mockSource,
-				ImageName: "test",
-				Filter:    nil,
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			Expect(cpSpec.MachineImages[0].Versions).To(HaveLen(2))
-		})
-
-		It("logs how many versions each step of Fetch removed", func(ctx SpecContext) {
+	Describe("Fetch logging", func() {
+		It("logs how many versions the validation step removed", func(ctx SpecContext) {
 			mockSource.images = []ossync.SourceImage{
 				{Version: "1.0.0", Architectures: []string{"amd64"}},
 				{Version: "2.0.0", Architectures: []string{"amd64"}},
@@ -736,25 +757,10 @@ var _ = Describe("ImageUpdater", func() {
 				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
 				Source:    &mockSource,
 				ImageName: "test",
-				Filter:    &captureFilter{drop: "1.0.0"},
 			}
 			var cpSpec gardencorev1beta1.CloudProfileSpec
 			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
 			Expect(logs.String()).To(ContainSubstring(`"msg"="applied filter step" "step"="validation" "before"=5 "after"=3 "removed"=2 "image"="test"`))
-			Expect(logs.String()).To(ContainSubstring(`"step"="garbage-collection" "before"=3 "after"=2 "removed"=1`))
-		})
-
-		It("does not log a garbage collection step when Filter is nil", func(ctx SpecContext) {
-			mockSource.images = []ossync.SourceImage{{Version: "1.0.0", Architectures: []string{"amd64"}}}
-			var logs strings.Builder
-			updater := ossync.ImageUpdater{
-				Log:       funcr.New(func(prefix, args string) { logs.WriteString(prefix + args + "\n") }, funcr.Options{}),
-				Source:    &mockSource,
-				ImageName: "test",
-			}
-			var cpSpec gardencorev1beta1.CloudProfileSpec
-			Expect(runUpdate(ctx, updater, &cpSpec)).To(Succeed())
-			Expect(logs.String()).NotTo(ContainSubstring("garbage-collection"))
 		})
 	})
 

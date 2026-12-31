@@ -98,13 +98,6 @@ type Provider interface {
 	Configure(providerConfig *runtime.RawExtension, versions []SourceImage) (*runtime.RawExtension, error)
 }
 
-// VersionFilter removes source images that should not be written into the
-// CloudProfile (e.g. garbage-collected stale versions). It is pure: it performs
-// no I/O and is applied inside Fetch after the versions are validated and sorted.
-type VersionFilter interface {
-	Filter(images []SourceImage) []SourceImage
-}
-
 // LogFilterStep logs how many versions a pipeline step let through, with the
 // same keys for every step: step, before, after and removed. Callers add
 // step-specific details.
@@ -173,9 +166,6 @@ type ImageUpdater struct {
 	// CloudProfile. It overrides any value already present for this image in the
 	// base spec (spec.cloudProfile.machineImages).
 	UpdateStrategy *gardenerv1beta1.MachineImageUpdateStrategy
-	// Filter, when set, removes source images (e.g. garbage-collected stale
-	// versions) after they are fetched. Nil means no filtering.
-	Filter VersionFilter
 }
 
 func (iu *ImageUpdater) resolveExpiration(src SourceImage, existing *metav1.Time) *metav1.Time {
@@ -230,11 +220,6 @@ func (iu *ImageUpdater) Fetch(ctx context.Context) ([]SourceImage, error) {
 		}
 		return cmp.Compare(a.Version, b.Version)
 	})
-	if iu.Filter != nil {
-		before := len(sourceImages)
-		sourceImages = iu.Filter.Filter(sourceImages)
-		LogFilterStep(iu.Log, "garbage-collection", before, len(sourceImages), "image", iu.ImageName)
-	}
 	return sourceImages, nil
 }
 
@@ -288,11 +273,25 @@ func (iu *ImageUpdater) Apply(
 	return machineImages, providerConfig, nil
 }
 
+// legacyClassification is the classification written on the entry named by the
+// image tag. Gardener rejects two versions with an explicit "supported" and the
+// same major.minor, and the tag of a flavor (2150.19.0-baremetal-sci-usi-...)
+// has the major.minor of its clean version (2150.19.0). So only the entry that
+// is the clean version says "supported"; a flavor tag is left unset, which
+// Gardener reads as supported too.
+func legacyClassification(src SourceImage) *gardenerv1beta1.VersionClassification {
+	if src.Classification != nil && *src.Classification == gardenerv1beta1.ClassificationSupported &&
+		src.Version != src.effectiveVersion() {
+		return nil
+	}
+	return src.Classification
+}
+
 func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage, existingVersions map[string]int, src SourceImage) {
 	if idx, exists := existingVersions[src.Version]; exists {
 		v := &image.Versions[idx]
 		v.Architectures = src.Architectures
-		v.Classification = src.Classification                          //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+		v.Classification = legacyClassification(src)                   //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		v.ExpirationDate = iu.resolveExpiration(src, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		v.InPlaceUpdates = buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate)
 		return
@@ -308,8 +307,8 @@ func (iu *ImageUpdater) upsertLegacyVersion(image *gardenerv1beta1.MachineImage,
 	image.Versions = append(image.Versions, gardenerv1beta1.MachineImageVersion{
 		ExpirableVersion: gardenerv1beta1.ExpirableVersion{
 			Version:        src.Version,
-			Classification: src.Classification, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			ExpirationDate: src.ExpirationDate, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			Classification: legacyClassification(src), //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			ExpirationDate: src.ExpirationDate,        //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
 		},
 		Architectures:  src.Architectures,
 		InPlaceUpdates: buildInPlaceUpdates(src.SupportInPlaceUpdate, iu.MinVersionForUpdate),

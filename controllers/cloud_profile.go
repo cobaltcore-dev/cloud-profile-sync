@@ -29,14 +29,10 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	base := &mcp.Spec.CloudProfile
 
-	// Shoots are needed to compute protected / referenced versions: for garbage
-	// collection, for deprecating excluded-but-referenced versions via the
-	// per-image blocklist/allowlist config, and for exempting referenced versions
-	// from the stabilization period.
-	needShootsForGC := mcp.Spec.GarbageCollection != nil && mcp.Spec.GarbageCollection.Enabled && !mcp.Spec.MachineImagesPaused
-	needShootsForConfig := !mcp.Spec.MachineImagesPaused && needShootsToAnyImageUpdate(mcp.Spec.MachineImageUpdates)
+	// Shoots tell which versions are in use.
+	needShootsForImages := !mcp.Spec.MachineImagesPaused && len(mcp.Spec.MachineImageUpdates) > 0
 	needShootsForK8s := mcp.Spec.KubernetesUpdate != nil
-	needShoots := needShootsForGC || needShootsForConfig || needShootsForK8s
+	needShoots := needShootsForImages || needShootsForK8s
 	var shoots *gardenerv1beta1.ShootList
 	if needShoots {
 		shoots = &gardenerv1beta1.ShootList{}
@@ -47,8 +43,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 
 	var imgs []gardenerv1beta1.MachineImage
 	var providerConfig *runtime.RawExtension
-	// Versions whose expiration date was enforced by the blocklist/allowlist
-	// (keyed by expirationDateKey); see carryExpirationDates.
+	// Force-expired versions (expirationDateKey), see carryExpirationDates.
 	forcedExpirations := make(map[string]struct{})
 	if !mcp.Spec.MachineImagesPaused {
 		imgs = base.MachineImages
@@ -80,7 +75,11 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 		versions = v
 	}
 
+	// Before and after the reconcile, for the change log.
+	var imagesBefore, imagesAfter []gardenerv1beta1.MachineImage
+	var k8sBefore, k8sAfter []gardenerv1beta1.ExpirableVersion
 	op, err := controllerutil.CreateOrPatch(ctx, r.Client, &cloudProfile, func() error {
+		imagesBefore, k8sBefore = cloudProfile.Spec.MachineImages, cloudProfile.Spec.Kubernetes.Versions
 		if err := controllerutil.SetControllerReference(mcp, &cloudProfile, r.Scheme()); err != nil {
 			return err
 		}
@@ -102,6 +101,7 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 			cloudProfile.Spec.Kubernetes.Versions = versions
 		}
 		gardenerv1beta1.SetObjectDefaults_CloudProfile(&cloudProfile)
+		imagesAfter, k8sAfter = cloudProfile.Spec.MachineImages, cloudProfile.Spec.Kubernetes.Versions
 		return nil
 	})
 	log.V(1).Info("CloudProfile patch operation", "operation", op)
@@ -114,6 +114,10 @@ func (r *Reconciler) reconcileCloudProfile(ctx context.Context, log logr.Logger,
 			return nil
 		}
 		return fmt.Errorf("failed to create or patch CloudProfile: %w", err)
+	}
+	if op != controllerutil.OperationResultNone {
+		changes := append(diffMachineImages(imagesBefore, imagesAfter), diffKubernetesVersions(k8sBefore, k8sAfter)...)
+		log.Info("CloudProfile updated", "cloudProfile", cloudProfile.Name, "operation", op, "changes", logChanges(log, changes))
 	}
 	statusErr := r.patchStatusAndCondition(ctx, mcp, v1alpha1.SucceededReconcileStatus, metav1.Condition{
 		Type:               CloudProfileAppliedConditionType,
@@ -151,7 +155,7 @@ func copyStaticSpecFields(dst *gardenerv1beta1.CloudProfileSpec, src *v1alpha1.C
 }
 
 // deepCopyMachineImages returns a deep copy of the given machine images so
-// in-place edits (e.g. carrying expiration dates) never mutate the shared
+// in-place edits never mutate the shared
 // pre-fetched slice across CreateOrPatch retries.
 func deepCopyMachineImages(images []gardenerv1beta1.MachineImage) []gardenerv1beta1.MachineImage {
 	if images == nil {
@@ -214,13 +218,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	gcFilter, err := r.buildGCFilter(mcp, shoots, update)
-	if err != nil {
-		// Garbage collection is best-effort: an invalid GC config must not block
-		// the rest of the reconcile. Fall back to no GC filtering.
-		log.Error(err, "skipping garbage collection for machine image", "image", update.ImageName)
-		gcFilter = nil
-	}
 
 	updater := ossync.ImageUpdater{
 		Log:                 log,
@@ -231,7 +228,6 @@ func (r *Reconciler) prepareMachineImageUpdate(
 		EnableCapabilities:  r.EnableCapabilities,
 		MinVersionForUpdate: update.MinVersionForUpdate,
 		UpdateStrategy:      update.UpdateStrategy,
-		Filter:              gcFilter,
 	}
 
 	sourceImages, err := updater.Fetch(ctx)
@@ -241,6 +237,7 @@ func (r *Reconciler) prepareMachineImageUpdate(
 
 	sourceImages = lifecycle.FilterByStabilization(sourceImages)
 	sourceImages = lifecycle.FilterByBlocklist(sourceImages)
+	sourceImages = lifecycle.Classify(sourceImages)
 	forced := forcedExpirationKeys(update.ImageName, sourceImages)
 
 	images, providerConfig, err := updater.Apply(mcp.Spec.CloudProfile.MachineCapabilities, baseImages, baseProviderConfig, sourceImages)
@@ -257,9 +254,8 @@ func (r *Reconciler) prepareMachineImageUpdate(
 	return images, providerConfig, forced, nil
 }
 
-// forcedExpirationKeys returns the expirationDateKeys of all versions the
-// lifecycle force-expired. Both the registry tag and the clean semantic version
-// are included, since both end up as entries in the CloudProfile.
+// forcedExpirationKeys returns the keys of the force-expired versions (tag and
+// clean version).
 func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[string]struct{} {
 	keys := make(map[string]struct{})
 	for _, img := range images {
@@ -272,22 +268,6 @@ func forcedExpirationKeys(imageName string, images []ossync.SourceImage) map[str
 		}
 	}
 	return keys
-}
-
-func needShootsToAnyImageUpdate(updates []v1alpha1.MachineImageUpdate) bool {
-	for _, update := range updates {
-		c := update.Config
-		if c == nil {
-			continue
-		}
-		if len(c.BlockedVersions) > 0 || len(c.AllowedVersionPatterns) > 0 {
-			return true
-		}
-		if c.Classification != nil && c.Classification.StabilizationPeriod != nil {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *Reconciler) prepareKubernetesUpdate(ctx context.Context, log logr.Logger, cfg v1alpha1.KubernetesVersionUpdateConfig, shoots *gardenerv1beta1.ShootList) ([]gardenerv1beta1.ExpirableVersion, error) {
@@ -323,6 +303,7 @@ func (r *Reconciler) prepareKubernetesUpdate(ctx context.Context, log logr.Logge
 	return versions, nil
 }
 
+// carryExpirationDates keeps the earlier live date of force-expired versions.
 func carryExpirationDates(existing, next []gardenerv1beta1.MachineImage, forced map[string]struct{}) {
 	stored := make(map[string]*metav1.Time)
 	for _, img := range existing {
@@ -336,19 +317,16 @@ func carryExpirationDates(existing, next []gardenerv1beta1.MachineImage, forced 
 		img := &next[i]
 		for j := range img.Versions {
 			v := &img.Versions[j]
-			isDeprecated := v.Classification != nil && *v.Classification == gardenerv1beta1.ClassificationDeprecated //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
-			if !isDeprecated {
-				continue
-			}
 			key := expirationDateKey(img.Name, v.Version)
-			exp, ok := stored[key]
-			if !ok {
+			if _, isForced := forced[key]; !isForced {
 				continue
 			}
-			if _, isForced := forced[key]; isForced {
-				exp = ossync.EarliestTime(exp, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			if v.Classification == nil || *v.Classification != gardenerv1beta1.ClassificationDeprecated { //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+				continue
 			}
-			v.ExpirationDate = exp //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			if exp, ok := stored[key]; ok {
+				v.ExpirationDate = ossync.EarliestTime(exp, v.ExpirationDate) //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+			}
 		}
 	}
 }

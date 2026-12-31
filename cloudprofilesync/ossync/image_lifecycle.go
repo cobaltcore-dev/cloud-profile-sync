@@ -134,12 +134,8 @@ func (il *ImageLifecycle) FilterByStabilization(images []SourceImage) []SourceIm
 	return kept
 }
 
-// FilterByBlocklist removes versions that are blocked or do not match the
-// allowlist. A version that is excluded but still referenced by a Shoot is not
-// dropped: it is kept with Classification force-set to Deprecated and
-// ExpirationDate set to Now, so Gardener force-migrates the referencing Shoots
-// at their next maintenance window. Excluded-and-unreferenced versions are
-// removed entirely.
+// FilterByBlocklist removes blocked and not allowed versions. One that a Shoot
+// still uses is kept and marked ForceExpire for Classify.
 func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage {
 	rules := &il.rules
 	if !rules.configured {
@@ -158,7 +154,8 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 		}
 		il.Log.Info("shoot-referenced version was force-deprecated by blocklist/allowlist",
 			"image", il.ImageName, "version", img.effectiveVersion())
-		kept = append(kept, il.deprecatedImage(img))
+		img.ForceExpire = true
+		kept = append(kept, img)
 		forceDeprecated++
 	}
 	LogFilterStep(il.Log, "blocklist-allowlist", len(images), len(kept), "image", il.ImageName,
@@ -169,6 +166,138 @@ func (il *ImageLifecycle) FilterByBlocklist(images []SourceImage) []SourceImage 
 			"image", il.ImageName)
 	}
 	return kept
+}
+
+// versionGroup holds the images of one effective version (for example the
+// flavors of a CleanVersion). They are classified together.
+type versionGroup struct {
+	version     semver.Version
+	parsed      bool      // false: not valid semver, never superseded
+	publishedAt time.Time // earliest of the group
+	referenced  bool
+}
+
+// Classify sets the classification and expiration date of every version:
+//
+//	expirationDate = publishedAt + stabilizationPeriod + maxSupportedAge
+//
+// Only the latest version of each semver major is Supported, older ones are
+// Deprecated. An expired version is removed, or kept as Deprecated with its past
+// date if a Shoot uses it (Gardener rejects "expired" without the lifecycle
+// feature gate). ForceExpire images are Deprecated with Now as date and are
+// ignored when the latest version is chosen. The input is not modified.
+func (il *ImageLifecycle) Classify(images []SourceImage) []SourceImage {
+	maxAge := v1alpha1.DefaultMaxSupportedAge
+	var stabilization time.Duration
+	if c := il.classificationConfig(); c != nil {
+		if c.MaxSupportedAge != nil && c.MaxSupportedAge.Duration > 0 {
+			maxAge = c.MaxSupportedAge.Duration
+		}
+		if c.StabilizationPeriod != nil && c.StabilizationPeriod.Duration > 0 {
+			stabilization = c.StabilizationPeriod.Duration
+		}
+	}
+
+	groups := buildVersionGroups(images, il)
+	activeVersions := activeForEachMajor(groups)
+
+	classified := make([]SourceImage, 0, len(images))
+	var supported, deprecated, expiredKept, pruned int
+	for _, img := range images {
+		if img.ForceExpire {
+			// Excluded but used by a Shoot: expire it now.
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+			img.ExpirationDate = &metav1.Time{Time: il.Now}
+			classified = append(classified, img)
+			continue
+		}
+		g := groups[img.effectiveVersion()]
+		if g.publishedAt.IsZero() {
+			// Fetch drops undated images; this guards callers that skip it.
+			il.Log.Info("not classifying version without a publish time", "image", il.ImageName, "version", img.effectiveVersion())
+			supported++
+			img.Classification = new(gardenerv1beta1.ClassificationSupported)
+			classified = append(classified, img)
+			continue
+		}
+
+		expiry := g.publishedAt.Add(stabilization + maxAge)
+		expired := !il.Now.Before(expiry)
+		superseded := g.parsed && g.version.LT(activeVersions[g.version.Major])
+
+		switch {
+		case expired && !g.referenced:
+			pruned++
+			continue
+		case expired:
+			expiredKept++
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+			img.ForceExpire = true
+		case superseded:
+			deprecated++
+			img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
+		default:
+			supported++
+			img.Classification = new(gardenerv1beta1.ClassificationSupported)
+		}
+		img.ExpirationDate = &metav1.Time{Time: expiry}
+		classified = append(classified, img)
+	}
+
+	LogFilterStep(il.Log, "classification", len(images), len(classified), "image", il.ImageName,
+		"maxSupportedAge", maxAge.String(), "stabilizationPeriod", stabilization.String(),
+		"supported", supported, "deprecated", deprecated, "expiredKeptBecauseReferenced", expiredKept)
+	return classified
+}
+
+func buildVersionGroups(images []SourceImage, il *ImageLifecycle) map[string]*versionGroup {
+	groups := make(map[string]*versionGroup)
+	for _, img := range images {
+		if img.ForceExpire {
+			continue
+		}
+		key := img.effectiveVersion()
+		g, ok := groups[key]
+		if !ok {
+			g = &versionGroup{}
+			g.version, g.parsed = parseVersion(key)
+			groups[key] = g
+		}
+		if !img.PublishedAt.IsZero() && (g.publishedAt.IsZero() || img.PublishedAt.Before(g.publishedAt)) {
+			g.publishedAt = img.PublishedAt
+		}
+		g.referenced = g.referenced || il.isReferenced(img)
+	}
+
+	return groups
+}
+
+// activeForEachMajor returns the latest version of each major.
+func activeForEachMajor(groups map[string]*versionGroup) map[uint64]semver.Version {
+	active := make(map[uint64]semver.Version)
+	for _, g := range groups {
+		if !g.parsed {
+			continue
+		}
+		if cur, ok := active[g.version.Major]; !ok || g.version.GT(cur) {
+			active[g.version.Major] = g.version
+		}
+	}
+
+	return active
+}
+
+func (il *ImageLifecycle) classificationConfig() *v1alpha1.ClassificationConfig {
+	if il.Config == nil {
+		return nil
+	}
+	return il.Config.Classification
+}
+
+// parseVersion parses tolerantly (e.g. "1921.0").
+func parseVersion(version string) (semver.Version, bool) {
+	v, err := semver.ParseTolerant(version)
+	return v, err == nil
 }
 
 // TagFilter returns a TagFilter that applies the blocklist / allowlist to raw
@@ -236,17 +365,9 @@ func (il *ImageLifecycle) versionReferenced(version string) bool {
 	return ok
 }
 
-// isReferenced reports whether the image's Version or CleanVersion is referenced
-// by a Shoot.
+// isReferenced reports whether a Shoot uses the image's Version or CleanVersion.
 func (il *ImageLifecycle) isReferenced(img SourceImage) bool {
 	return il.versionReferenced(img.Version) || (img.CleanVersion != "" && il.versionReferenced(img.CleanVersion))
-}
-
-func (il *ImageLifecycle) deprecatedImage(img SourceImage) SourceImage {
-	img.Classification = new(gardenerv1beta1.ClassificationDeprecated)
-	img.ExpirationDate = &metav1.Time{Time: il.Now}
-	img.ForceExpire = true
-	return img
 }
 
 // isIncluded reports whether an image is admitted: it is not blocked and, when

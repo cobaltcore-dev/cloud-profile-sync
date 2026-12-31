@@ -54,11 +54,19 @@ func validMachineImage(name string, versions ...string) gardenerv1beta1.MachineI
 	}
 }
 
-// setGC assigns the given garbage collection config to the ManagedCloudProfile
-// spec. Garbage collection is configured once per profile and applies to all
-// machine image updates.
-func setGC(mcp *v1alpha1.ManagedCloudProfile, cfg *v1alpha1.GarbageCollectionConfig) {
-	mcp.Spec.GarbageCollection = cfg
+// setMaxSupportedAge sets classification.maxSupportedAge on every machine image
+// update. Call it after the updates are assigned.
+func setMaxSupportedAge(mcp *v1alpha1.ManagedCloudProfile, d time.Duration) {
+	for i := range mcp.Spec.MachineImageUpdates {
+		u := &mcp.Spec.MachineImageUpdates[i]
+		if u.Config == nil {
+			u.Config = &v1alpha1.MachineImageConfig{}
+		}
+		if u.Config.Classification == nil {
+			u.Config.Classification = &v1alpha1.ClassificationConfig{}
+		}
+		u.Config.Classification.MaxSupportedAge = &metav1.Duration{Duration: d}
+	}
 }
 
 // referencingShoot returns a Shoot whose single worker pool uses the given
@@ -357,8 +365,21 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(mi).To(HaveLen(1))
 		Expect(mi[0].Name).To(Equal("the-image"))
 		vers := mi[0].Versions
-		Expect(vers).To(ContainElement(gardenerv1beta1.MachineImageVersion{Version: "1.0.0", Architectures: []string{"amd64"}, CRI: []gardenerv1beta1.CRI{{Name: "containerd"}}}))
-		Expect(vers).To(ContainElement(gardenerv1beta1.MachineImageVersion{Version: "1.0.1+abc", Architectures: []string{"amd64"}, CRI: []gardenerv1beta1.CRI{{Name: "containerd"}}}))
+		Expect(versionsByMachineImage(cloudProfile, "the-image")).To(ConsistOf("1.0.0", "1.0.1+abc"))
+		// 1.0.1+abc is the latest, 1.0.0 is deprecated.
+		wantExpiry := time.Now().Add(-defaultPushAge + v1alpha1.DefaultMaxSupportedAge)
+		for _, v := range vers {
+			Expect(v.Architectures).To(Equal([]string{"amd64"}))
+			Expect(v.CRI).To(Equal([]gardenerv1beta1.CRI{{Name: "containerd"}}))
+			classification, expiration := legacyLifecycle(v)
+			want := gardenerv1beta1.ClassificationSupported
+			if v.Version == "1.0.0" {
+				want = gardenerv1beta1.ClassificationDeprecated
+			}
+			Expect(classification).To(HaveValue(Equal(want)), v.Version)
+			Expect(expiration).NotTo(BeNil())
+			Expect(expiration.Time).To(BeTemporally("~", wantExpiry, time.Minute))
+		}
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
@@ -429,9 +450,11 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(expiration).NotTo(BeNil())
 		Expect(expiration.Time).To(BeTemporally("~", time.Now(), time.Minute))
 
+		// 1.0.1+abc is blocked, so 1.0.0 is the latest.
 		classification, expiration = legacyLifecycle(versionByName(cloudProfile, "1.0.0"))
-		Expect(classification).To(BeNil())
-		Expect(expiration).To(BeNil())
+		Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationSupported)))
+		Expect(expiration).NotTo(BeNil())
+		Expect(expiration.Time).To(BeTemporally(">", time.Now()))
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
@@ -442,8 +465,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		later := metav1.NewTime(time.Now().AddDate(1, 0, 0))
 		deprecated := gardenerv1beta1.ClassificationDeprecated
 
-		// A live CloudProfile whose version already carries a far-future
-		// expiration date, e.g. stamped earlier by another source.
+		// A live far-future date must not postpone the computed expiry.
 		var existing gardenerv1beta1.CloudProfile
 		existing.Name = name
 		existing.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
@@ -483,6 +505,56 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
 	})
 
+	It("keeps the first expiration date of a force-deprecated version on later reconciles", func(ctx SpecContext) {
+		const name = "test-oci-blocked-stable-expiry"
+		first := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
+		deprecated := gardenerv1beta1.ClassificationDeprecated
+
+		// Live CloudProfile: the blocked version was stamped two hours ago.
+		var existing gardenerv1beta1.CloudProfile
+		existing.Name = name
+		existing.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
+		existing.Spec.MachineTypes = []gardenerv1beta1.MachineType{{Name: "baz"}}
+		existing.Spec.Kubernetes.Versions = []gardenerv1beta1.ExpirableVersion{{Version: "1.30.0"}}
+		existing.Spec.MachineImages = []gardenerv1beta1.MachineImage{{
+			Name: "the-image",
+			Versions: []gardenerv1beta1.MachineImageVersion{{
+				ExpirableVersion: gardenerv1beta1.ExpirableVersion{
+					Version:        "1.0.1+abc",
+					Classification: &deprecated, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+					ExpirationDate: &first,      //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+				},
+				Architectures: []string{"amd64"},
+			}},
+		}}
+		Expect(k8sClient.Create(ctx, &existing)).To(Succeed())
+
+		var mcp v1alpha1.ManagedCloudProfile
+		mcp.Name = name
+		mcp.Spec.CloudProfile = baseCloudProfileSpec()
+		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
+			ociUpdateWithConfig(&v1alpha1.MachineImageConfig{BlockedVersions: []string{"1.0.1+abc"}}),
+		}
+		Expect(k8sClient.Create(ctx, referencingShoot("blocked-stable-expiry-shoot", name, "the-image", "1.0.1+abc"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+		expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+
+		reconciler := &controllers.Reconciler{Client: k8sClient}
+		for range 2 {
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: name})
+			Expect(err).ToNot(HaveOccurred())
+		}
+
+		cloudProfile := getCloudProfile(ctx, name)
+		classification, expiration := legacyLifecycle(versionByName(cloudProfile, "1.0.1+abc"))
+		Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationDeprecated)))
+		Expect(expiration).NotTo(BeNil())
+		Expect(expiration.Time).To(BeTemporally("==", first.Time), "the first stamp must not move to the time of a later reconcile")
+
+		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
+	})
+
 	It("keeps a non-allowlisted version that a Shoot still references, force-deprecated", func(ctx SpecContext) {
 		var mcp v1alpha1.ManagedCloudProfile
 		mcp.Name = "test-oci-allowlist-referenced"
@@ -507,6 +579,201 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, cloudProfile)).To(Succeed())
+	})
+
+	Describe("version classification", func() {
+		// One repository per spec: the registry keeps tags between specs.
+		const classifyRepo = "account/classify-repo"
+		const stableRepo = "account/classify-stable-repo"
+		const gcRepo = "account/classify-gc-repo"
+		const day = 24 * time.Hour
+		maxAge := v1alpha1.DefaultMaxSupportedAge
+
+		classifyUpdate := func(repository string) v1alpha1.MachineImageUpdate {
+			return v1alpha1.MachineImageUpdate{
+				ImageName:  "classify-image",
+				Enrichment: keppelEnrichment(repository),
+				Source: v1alpha1.MachineImageUpdateSource{
+					OCI: &v1alpha1.OCI{Registry: registryAddr, Repository: repository, Insecure: true},
+				},
+				Provider: v1alpha1.MachineImageUpdateProvider{
+					IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{Registry: registryAddr, Repository: repository},
+				},
+			}
+		}
+		classifiedVersion := func(cp *gardenerv1beta1.CloudProfile, version string) gardenerv1beta1.MachineImageVersion {
+			GinkgoHelper()
+			for _, mi := range cp.Spec.MachineImages {
+				if mi.Name != "classify-image" {
+					continue
+				}
+				for _, v := range mi.Versions {
+					if v.Version == version {
+						return v
+					}
+				}
+			}
+			Fail("version " + version + " not found in the CloudProfile")
+			return gardenerv1beta1.MachineImageVersion{}
+		}
+
+		It("anchors expiry to the publish time, deprecates older versions and prunes expired versions", func(ctx SpecContext) {
+			// 1.0.0 and 2.0.0 are expired; 1.2.0 is the latest of major 1.
+			published := map[string]time.Time{
+				"1.0.0": publishedAgo(maxAge + 30*day),
+				"1.1.0": publishedAgo(100 * day),
+				"1.2.0": publishedAgo(5 * day),
+				"2.0.0": publishedAgo(maxAge + 30*day),
+			}
+			for tag, at := range published {
+				pushImage(ctx, classifyRepo, tag, nil)
+				keppelAPI.setPushed(classifyRepo, tag, at)
+			}
+
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "classify-mcp"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{classifyUpdate(classifyRepo)}
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+			// 2.0.0 is expired but a Shoot still runs it.
+			Expect(k8sClient.Create(ctx, referencingShoot("classify-shoot", mcp.Name, "classify-image", "2.0.0"))).To(Succeed())
+
+			reconciler := &controllers.Reconciler{Client: k8sClient}
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+			Expect(err).ToNot(HaveOccurred())
+
+			cp := getCloudProfile(ctx, mcp.Name)
+			Expect(versionsByMachineImage(cp, "classify-image")).To(ConsistOf("1.1.0", "1.2.0", "2.0.0"),
+				"the expired, unreferenced 1.0.0 is pruned")
+
+			classification, expiration := legacyLifecycle(classifiedVersion(cp, "1.2.0"))
+			Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationSupported)))
+			Expect(expiration.Time).To(BeTemporally("~", published["1.2.0"].Add(maxAge), time.Minute))
+
+			classification, expiration = legacyLifecycle(classifiedVersion(cp, "1.1.0"))
+			Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationDeprecated)))
+			Expect(expiration.Time).To(BeTemporally("~", published["1.1.0"].Add(maxAge), time.Minute))
+			Expect(expiration.Time).To(BeTemporally(">", time.Now()), "a deprecated version keeps its deprecation window")
+
+			// Never "expired" (Gardener rejects it): deprecated with a past date.
+			classification, expiration = legacyLifecycle(classifiedVersion(cp, "2.0.0"))
+			Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationDeprecated)))
+			Expect(expiration.Time).To(BeTemporally("~", published["2.0.0"].Add(maxAge), time.Minute))
+			Expect(expiration.Time).To(BeTemporally("<", time.Now()))
+
+			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+		})
+
+		It("does not move the expiration date of an expired version a Shoot uses later than the one in the CloudProfile", func(ctx SpecContext) {
+			const repo = "account/classify-expired-repo"
+			pushImage(ctx, repo, "1.0.0", nil)
+			pushImage(ctx, repo, "2.0.0", nil)
+			keppelAPI.setPushed(repo, "1.0.0", publishedAgo(maxAge+30*day))
+			keppelAPI.setPushed(repo, "2.0.0", publishedAgo(day))
+
+			// The live date is earlier than the computed one.
+			earlier := metav1.NewTime(time.Now().Add(-40 * day).Truncate(time.Second))
+			deprecated := gardenerv1beta1.ClassificationDeprecated
+			var existing gardenerv1beta1.CloudProfile
+			existing.Name = "classify-expired-mcp"
+			existing.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
+			existing.Spec.MachineTypes = []gardenerv1beta1.MachineType{{Name: "baz"}}
+			existing.Spec.Kubernetes.Versions = []gardenerv1beta1.ExpirableVersion{{Version: "1.30.0"}}
+			existing.Spec.MachineImages = []gardenerv1beta1.MachineImage{{
+				Name: "classify-image",
+				Versions: []gardenerv1beta1.MachineImageVersion{{
+					ExpirableVersion: gardenerv1beta1.ExpirableVersion{
+						Version:        "1.0.0",
+						Classification: &deprecated, //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+						ExpirationDate: &earlier,    //nolint:staticcheck // legacy fields; Lifecycle needs the VersionClassificationLifecycle feature gate
+					},
+					Architectures: []string{"amd64"},
+				}},
+			}}
+			Expect(k8sClient.Create(ctx, &existing)).To(Succeed())
+
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = existing.Name
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{classifyUpdate(repo)}
+			Expect(k8sClient.Create(ctx, referencingShoot("classify-expired-shoot", mcp.Name, "classify-image", "1.0.0"))).To(Succeed())
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+			expectReconcileStatus(ctx, &mcp, v1alpha1.SucceededReconcileStatus)
+
+			cp := getCloudProfile(ctx, mcp.Name)
+			classification, expiration := legacyLifecycle(classifiedVersion(cp, "1.0.0"))
+			Expect(classification).To(HaveValue(Equal(gardenerv1beta1.ClassificationDeprecated)))
+			Expect(expiration.Time).To(BeTemporally("==", earlier.Time), "the earlier date in the CloudProfile wins over publishedAt+maxAge")
+
+			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+		})
+
+		It("keeps the same expiration date on every reconcile and honors maxSupportedAge", func(ctx SpecContext) {
+			pushImage(ctx, stableRepo, "1.0.0", nil)
+			pushImage(ctx, stableRepo, "1.1.0", nil)
+			keppelAPI.setPushed(stableRepo, "1.0.0", publishedAgo(40*day))
+			keppelAPI.setPushed(stableRepo, "1.1.0", publishedAgo(10*day))
+
+			update := classifyUpdate(stableRepo)
+			update.Config = &v1alpha1.MachineImageConfig{Classification: &v1alpha1.ClassificationConfig{
+				MaxSupportedAge: &metav1.Duration{Duration: 30 * day},
+			}}
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "classify-stable-mcp"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+			reconciler := &controllers.Reconciler{Client: k8sClient}
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+			Expect(err).ToNot(HaveOccurred())
+			cp := getCloudProfile(ctx, mcp.Name)
+			Expect(versionsByMachineImage(cp, "classify-image")).To(ConsistOf("1.1.0"), "1.0.0 is past the 30d max age")
+			_, first := legacyLifecycle(classifiedVersion(cp, "1.1.0"))
+			Expect(first.Time).To(BeTemporally("~", publishedAgo(10*day).Add(30*day), time.Minute))
+
+			_, err = reconciler.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+			Expect(err).ToNot(HaveOccurred())
+			_, second := legacyLifecycle(classifiedVersion(getCloudProfile(ctx, mcp.Name), "1.1.0"))
+			Expect(second.Time).To(Equal(first.Time), "the expiration date must not move between reconciles")
+
+			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+		})
+
+		It("accepts the deprecated garbageCollection and ignores it", func(ctx SpecContext) {
+			pushImage(ctx, gcRepo, "1.0.0", nil)
+			keppelAPI.setPushed(gcRepo, "1.0.0", publishedAgo(10*day))
+
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "classify-gc-mcp"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{classifyUpdate(gcRepo)}
+			mcp.Spec.GarbageCollection = &v1alpha1.GarbageCollectionConfig{Enabled: true, MaxAge: metav1.Duration{Duration: time.Hour}}
+			Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
+
+			_, err := (&controllers.Reconciler{Client: k8sClient}).Reconcile(ctx, ctrl.Request{Name: mcp.Name})
+			Expect(err).ToNot(HaveOccurred())
+			cp := getCloudProfile(ctx, mcp.Name)
+			Expect(versionsByMachineImage(cp, "classify-image")).To(ConsistOf("1.0.0"), "a 1h maxAge must not delete a 10d old version")
+
+			Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
+		})
+
+		It("rejects a non-positive maxSupportedAge at admission", func(ctx SpecContext) {
+			update := classifyUpdate(classifyRepo)
+			update.Config = &v1alpha1.MachineImageConfig{Classification: &v1alpha1.ClassificationConfig{
+				MaxSupportedAge: &metav1.Duration{},
+			}}
+			var mcp v1alpha1.ManagedCloudProfile
+			mcp.Name = "classify-invalid-mcp"
+			mcp.Spec.CloudProfile = baseCloudProfileSpec()
+			mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{update}
+			Expect(k8sClient.Create(ctx, &mcp)).To(MatchError(ContainSubstring("maxSupportedAge must be positive")))
+		})
 	})
 
 	DescribeTable("rejects an invalid enrichment at admission",
@@ -1030,9 +1297,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		pushImage(ctx, gcRepo, newVersion, nil)
 		keppelAPI.setPushed(gcRepo, oldVersion, publishedAgo(48*time.Hour))
 
-		// Both versions come from the source so they flow through the GC filter.
-		// The base declares no machine images (hand-declared base images are never
-		// GC'd, and an entry with nil Versions is rejected by the CRD).
+		// Both versions come from the source: the base has no machine images.
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
@@ -1055,10 +1320,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			},
 		}
 
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-		})
+		setMaxSupportedAge(&mcp, 24*time.Hour)
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
@@ -1158,7 +1420,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, cp)).To(Succeed())
 	})
 
-	It("skips garbage collection when machine image updates are paused", func(ctx SpecContext) {
+	It("does not prune expired versions while machine image updates are paused", func(ctx SpecContext) {
 		var mcp v1alpha1.ManagedCloudProfile
 		mcp.Name = "gc-paused-mcp"
 
@@ -1194,10 +1456,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-		})
+		setMaxSupportedAge(&mcp, 24*time.Hour)
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		reconciler := &controllers.Reconciler{
@@ -1213,8 +1472,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			g.Expect(err).ToNot(HaveOccurred())
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 
-		// Wait for the CloudProfile to exist with both versions, then confirm GC
-		// never removes the unreferenced, stale oldVersion while paused.
+		// While paused, the stale oldVersion is not removed.
 		Eventually(func(g Gomega) []string {
 			var cp gardenerv1beta1.CloudProfile
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, &cp)).To(Succeed())
@@ -1300,10 +1558,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 			},
 		}
 
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: time.Second},
-		})
+		setMaxSupportedAge(&mcp, time.Second)
 
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
@@ -1365,16 +1620,12 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		}
 		Expect(k8sClient.Create(ctx, shoot)).To(Succeed())
 
-		// 1.0.1_abc is old enough to be garbage collected; 1.0.0 is not.
+		// 1.0.1_abc is old enough to be expired and pruned; 1.0.0 is not.
 		keppelAPI.setPushed(orasRepoName("repo"), "1.0.1_abc", publishedAgo(48*time.Hour))
 
 		mcp := &v1alpha1.ManagedCloudProfile{
 			Name: "test-shoot-preserve",
 			Spec: v1alpha1.ManagedCloudProfileSpec{
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 0},
-				},
 				CloudProfile: baseCloudProfileSpec(
 					gardenerv1beta1.MachineImage{
 						Name: "shoot-preserve-image",
@@ -1404,6 +1655,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
+		setMaxSupportedAge(mcp, time.Second)
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
 
 		reconciler := &controllers.Reconciler{
@@ -1437,9 +1689,9 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		))
 	})
 
-	It("handles invalid OCI registry for GC", func(ctx SpecContext) {
+	It("reports failure for an invalid OCI registry", func(ctx SpecContext) {
 		var mcp v1alpha1.ManagedCloudProfile
-		mcp.Name = "test-gc-invalid-registry"
+		mcp.Name = "test-invalid-registry"
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
 			{
@@ -1454,10 +1706,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: 3600000000000},
-		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -1498,14 +1746,14 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, getCloudProfile(ctx, mcp.Name))).To(Succeed())
 	})
 
-	It("reports failure when GC version listing errors occur", func(ctx SpecContext) {
+	It("reports failure when the Keppel API fails", func(ctx SpecContext) {
 		// The repository exists, but the Keppel API fails for it.
 		const failingRepo = "account/failing-repo"
 		pushImage(ctx, failingRepo, "1.0.0", nil)
 		keppelAPI.fail(failingRepo)
 
 		var mcp v1alpha1.ManagedCloudProfile
-		mcp.Name = "test-gc-list-error"
+		mcp.Name = "test-keppel-error"
 		mcp.Spec.CloudProfile = baseCloudProfileSpec()
 		mcp.Spec.MachineImageUpdates = []v1alpha1.MachineImageUpdate{
 			{
@@ -1526,10 +1774,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: 3600000000000},
-		})
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -1540,31 +1784,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				ContainSubstring("keppel request failed with status 500"),
 			)),
 		)
-
-		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
-	})
-
-	It("skips GC when no source is configured", func(ctx SpecContext) {
-		var mcp v1alpha1.ManagedCloudProfile
-		mcp.Name = "test-gc-no-source"
-		mcp.Spec.CloudProfile = baseCloudProfileSpec(
-			gardenerv1beta1.MachineImage{
-				Name: "test-image",
-				Versions: []gardenerv1beta1.MachineImageVersion{
-					{Version: "1.0.0", Architectures: []string{"amd64"}},
-				},
-			},
-		)
-		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
-
-		var cp gardenerv1beta1.CloudProfile
-		Eventually(func(g Gomega) error {
-			return k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, &cp)
-		}).Should(Succeed())
-
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, &cp)).To(Succeed())
-		Expect(cp.Spec.MachineImages).To(HaveLen(1))
-		Expect(cp.Spec.MachineImages[0].Versions).To(HaveLen(1))
 
 		Expect(k8sClient.Delete(ctx, &mcp)).To(Succeed())
 	})
@@ -1612,7 +1831,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, &cloudProfile)).To(Succeed())
 	})
 
-	It("updates ProviderConfig when garbage collecting machine image versions", func(ctx SpecContext) {
+	It("updates ProviderConfig when expired machine image versions are pruned", func(ctx SpecContext) {
 		var cloudProfile gardenerv1beta1.CloudProfile
 		cloudProfile.Name = "test-gc-provider-config"
 		cloudProfile.Spec.Regions = []gardenerv1beta1.Region{{Name: "foo"}}
@@ -1666,10 +1885,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
-		setGC(&mcp, &v1alpha1.GarbageCollectionConfig{
-			Enabled: true,
-			MaxAge:  metav1.Duration{Duration: 0},
-		})
+		setMaxSupportedAge(&mcp, time.Second)
 		Expect(k8sClient.Create(ctx, &mcp)).To(Succeed())
 
 		expectReconcileStatus(ctx, &mcp, v1alpha1.FailedReconcileStatus)
@@ -1754,10 +1970,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp := &v1alpha1.ManagedCloudProfile{
 			Name: "test-gc-protect-flavors",
 			Spec: v1alpha1.ManagedCloudProfileSpec{
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 0},
-				},
 				CloudProfile: func() v1alpha1.CloudProfileSpec {
 					cp := baseCloudProfileSpec(
 						gardenerv1beta1.MachineImage{
@@ -1792,6 +2004,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
+		setMaxSupportedAge(mcp, time.Second)
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
 
 		r := &controllers.Reconciler{
@@ -1828,183 +2041,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		Expect(k8sClient.Delete(ctx, shoot)).To(Succeed())
 	})
 
-	It("removes the capability flavor from spec.machineImages when its backing tag is garbage collected", func(ctx SpecContext) {
-		// Two flavor-bearing source images share clean version "2254.0.0". The old
-		// tag is stale+unreferenced so GC drops it from the source; the provider
-		// then never emits its flavor, leaving only the new tag's flavor.
-		oldTag := "2254.0.0-baremetal-sci-usi-amd64"
-		newTag := "2254.0.0-baremetal-sci-pxe-amd64"
-		cleanVersion := "2254.0.0"
-		// Capabilities come from each image's feature_set through featureToCapabilityMap.
-		featureMap := map[string]string{"_usi": "usi", "_pxe": "pxe"}
-		newCaps := gardenerv1beta1.Capabilities{"architecture": {"amd64"}, "usi": {"false"}, "pxe": {"true"}}
-
-		const repoName = "account/gc-flavor-repo"
-		pushImage(ctx, repoName, oldTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi"})
-		pushImage(ctx, repoName, newTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_pxe"})
-		keppelAPI.setPushed(repoName, oldTag, publishedAgo(48*time.Hour))
-
-		base := baseCloudProfileSpec()
-		base.MachineCapabilities = []gardenerv1beta1.CapabilityDefinition{
-			{Name: "architecture", Values: []string{"amd64"}},
-			{Name: "usi", Values: []string{"true", "false"}},
-			{Name: "pxe", Values: []string{"true", "false"}},
-		}
-
-		mcp := &v1alpha1.ManagedCloudProfile{
-			Name: "test-gc-flavor-removal",
-			Spec: v1alpha1.ManagedCloudProfileSpec{
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-				},
-				CloudProfile: base,
-				MachineImageUpdates: []v1alpha1.MachineImageUpdate{{
-					ImageName:  "gc-flavor-image",
-					Enrichment: keppelEnrichment(repoName),
-					Source: v1alpha1.MachineImageUpdateSource{
-						OCI: &v1alpha1.OCI{Registry: registryAddr, Repository: repoName, Insecure: true, FeatureToCapabilityMap: featureMap},
-					},
-					Provider: v1alpha1.MachineImageUpdateProvider{
-						IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-							Registry: "repo", Repository: "gc-flavor-image",
-						},
-					},
-				}},
-			},
-		}
-		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
-
-		r := &controllers.Reconciler{
-			Client:             k8sClient,
-			EnableCapabilities: true,
-		}
-		_, err := r.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
-		Expect(err).ToNot(HaveOccurred())
-
-		cp := &gardenerv1beta1.CloudProfile{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, cp)).To(Succeed())
-
-		var specFlavors []gardenerv1beta1.MachineImageFlavor
-		for _, mi := range cp.Spec.MachineImages {
-			if mi.Name == "gc-flavor-image" {
-				for _, v := range mi.Versions {
-					if v.Version == cleanVersion {
-						specFlavors = v.CapabilityFlavors
-					}
-				}
-			}
-		}
-		Expect(specFlavors).To(HaveLen(1))
-		Expect(specFlavors[0].Capabilities).To(Equal(newCaps))
-
-		Expect(k8sClient.Delete(ctx, mcp)).To(Succeed())
-	})
-
-	It("deletes only old flavors from a clean version entry, keeping new ones", func(ctx SpecContext) {
-		// Clean version "2254.0.0" has two source flavors: one old (GC'd), one recent
-		// (kept). After GC both providerConfig and spec.machineImages must reflect
-		// only the surviving flavor.
-		oldTag := "2254.0.0-baremetal-sci-usi-amd64"
-		newTag := "2254.0.0-baremetal-sci-usi-arm64"
-		cleanVersion := "2254.0.0"
-		// Capabilities come from each image's feature_set through featureToCapabilityMap.
-		featureMap := map[string]string{"_usi": "usi"}
-		newCaps := gardenerv1beta1.Capabilities{"architecture": {"arm64"}, "usi": {"true"}}
-
-		const repoName = "account/multi-flavor-repo"
-		pushImage(ctx, repoName, oldTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi"})
-		pushImage(ctx, repoName, newTag, map[string]string{"version": cleanVersion, ossync.FeatureSetAnnotation: "_usi", ossync.ArchitectureCapability: "arm64"})
-		keppelAPI.setPushed(repoName, oldTag, publishedAgo(48*time.Hour))
-
-		base := baseCloudProfileSpec()
-		base.MachineCapabilities = []gardenerv1beta1.CapabilityDefinition{
-			{Name: "architecture", Values: []string{"amd64", "arm64"}},
-			{Name: "usi", Values: []string{"true", "false"}},
-		}
-
-		mcp := &v1alpha1.ManagedCloudProfile{
-			Name: "test-gc-partial-flavor",
-			Spec: v1alpha1.ManagedCloudProfileSpec{
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-				},
-				CloudProfile: base,
-				MachineImageUpdates: []v1alpha1.MachineImageUpdate{
-					{
-						ImageName:  "multi-flavor-image",
-						Enrichment: keppelEnrichment(repoName),
-						Source: v1alpha1.MachineImageUpdateSource{
-							OCI: &v1alpha1.OCI{
-								Registry:               registryAddr,
-								Repository:             repoName,
-								Insecure:               true,
-								FeatureToCapabilityMap: featureMap,
-							},
-						},
-						Provider: v1alpha1.MachineImageUpdateProvider{
-							IroncoreMetal: &v1alpha1.MachineImagesUpdateProviderIroncoreMetal{
-								Registry:   "repo",
-								Repository: "multi-flavor-image",
-							},
-						},
-					},
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
-
-		r := &controllers.Reconciler{
-			Client:             k8sClient,
-			EnableCapabilities: true,
-		}
-		_, err := r.Reconcile(ctx, ctrl.Request{Name: mcp.Name})
-		Expect(err).ToNot(HaveOccurred())
-
-		cp := &gardenerv1beta1.CloudProfile{}
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mcp.Name}, cp)).To(Succeed())
-		Expect(cp.Spec.ProviderConfig).ToNot(BeNil())
-		var updatedCfg providercfg.CloudProfileConfig
-		Expect(json.Unmarshal(cp.Spec.ProviderConfig.Raw, &updatedCfg)).To(Succeed())
-
-		// Old flavor must be gone from providerConfig; new flavor must remain.
-		var flavors []string
-		for _, img := range updatedCfg.MachineImages {
-			if img.Name == "multi-flavor-image" {
-				for _, v := range img.Versions {
-					if v.Version == cleanVersion {
-						for _, f := range v.CapabilityFlavors {
-							flavors = append(flavors, f.Image)
-						}
-					}
-				}
-			}
-		}
-		Expect(flavors).ToNot(ContainElement("repo/multi-flavor-image:" + oldTag))
-		Expect(flavors).To(ContainElement("repo/multi-flavor-image:" + newTag))
-
-		// Clean version entry must still be present in spec.machineImages (has remaining flavor).
-		Expect(versionsByMachineImage(cp, "multi-flavor-image")).To(ContainElement(cleanVersion))
-
-		// spec.machineImages clean version entry must have only the surviving flavor's capabilities.
-		var specFlavors []gardenerv1beta1.MachineImageFlavor
-		for _, mi := range cp.Spec.MachineImages {
-			if mi.Name == "multi-flavor-image" {
-				for _, v := range mi.Versions {
-					if v.Version == cleanVersion {
-						specFlavors = v.CapabilityFlavors
-					}
-				}
-			}
-		}
-		Expect(specFlavors).To(HaveLen(1))
-		Expect(specFlavors[0].Capabilities).To(Equal(newCaps))
-
-		Expect(k8sClient.Delete(ctx, mcp)).To(Succeed())
-	})
-
-	It("cascade-deletes clean version entry when all its flavors are garbage collected", func(ctx SpecContext) {
+	It("cascade-deletes clean version entry when all its flavors expired", func(ctx SpecContext) {
 		// The source image backing clean version "2254.0.0" is stale+unreferenced, so
 		// GC drops it and the provider emits no entry for it. A second, fresh source
 		// version keeps the image entry valid so we can assert the stale clean version
@@ -2031,10 +2068,6 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 		mcp := &v1alpha1.ManagedCloudProfile{
 			Name: "test-gc-cascade",
 			Spec: v1alpha1.ManagedCloudProfileSpec{
-				GarbageCollection: &v1alpha1.GarbageCollectionConfig{
-					Enabled: true,
-					MaxAge:  metav1.Duration{Duration: 24 * time.Hour},
-				},
 				CloudProfile: base,
 				MachineImageUpdates: []v1alpha1.MachineImageUpdate{
 					{
@@ -2058,6 +2091,7 @@ var _ = Describe("The ManagedCloudProfile reconciler", func() {
 				},
 			},
 		}
+		setMaxSupportedAge(mcp, 24*time.Hour)
 		Expect(k8sClient.Create(ctx, mcp)).To(Succeed())
 
 		r := &controllers.Reconciler{

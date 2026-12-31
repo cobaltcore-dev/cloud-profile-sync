@@ -4,6 +4,8 @@
 package v1alpha1
 
 import (
+	"time"
+
 	gardenerv1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -23,7 +25,9 @@ type ManagedCloudProfileSpec struct {
 	// +optional
 	MachineImageUpdates []MachineImageUpdate `json:"machineImageUpdates,omitempty"`
 
-	// GarbageCollection contains configuration for automated garbage collection
+	// GarbageCollection is deprecated and ignored: use the machine image
+	// classification.maxSupportedAge instead. It is kept so that existing objects
+	// still apply.
 	// +optional
 	GarbageCollection *GarbageCollectionConfig `json:"garbageCollection,omitempty"`
 
@@ -141,14 +145,9 @@ type MachineImageUpdate struct {
 }
 
 // MachineImageConfig controls which source versions are admitted into the
-// CloudProfile for a single machine image update.
-//
-// A version is excluded when it appears in BlockedVersions, or when
-// AllowedVersionPatterns is non-empty and the version matches none of the
-// patterns. An excluded version that is still referenced by a Shoot is kept but
-// force-set to Deprecated with expirationDate=now (so Gardener force-migrates
-// the Shoots at their next maintenance window); an excluded version that is not
-// referenced is removed entirely.
+// CloudProfile and how they are classified. An excluded version (blocked, or not
+// allowed) is removed, or kept as Deprecated with expirationDate=now if a Shoot
+// still uses it.
 type MachineImageConfig struct {
 	// BlockedVersions lists exact semantic versions excluded from the CloudProfile
 	// (e.g. "2150.10.0"). Matching is exact against both the full registry tag
@@ -201,7 +200,18 @@ type ClassificationConfig struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="stabilizationPeriod must not be negative"
 	StabilizationPeriod *metav1.Duration `json:"stabilizationPeriod,omitempty"`
+
+	// MaxSupportedAge is how long a version stays usable:
+	// expirationDate = publishTime + stabilizationPeriod + maxSupportedAge.
+	// An expired version is removed, unless a Shoot still uses it (it is then kept
+	// as deprecated). Unset defaults to 4320h (6 months).
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="maxSupportedAge must be positive"
+	MaxSupportedAge *metav1.Duration `json:"maxSupportedAge,omitempty"`
 }
+
+// DefaultMaxSupportedAge (6 months) applies when MaxSupportedAge is unset.
+const DefaultMaxSupportedAge = 4320 * time.Hour
 
 // ImageFilter defines admission criteria for source images.
 type ImageFilter struct {
@@ -212,12 +222,12 @@ type ImageFilter struct {
 	RequiredFeatureSetValues []string `json:"requiredFeatureSetValues,omitempty"`
 }
 
+// GarbageCollectionConfig is deprecated and has no effect.
 type GarbageCollectionConfig struct {
-	// Enabled toggles garbage collection for this image.
+	// Enabled is ignored.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
-	// MaxAge defines the maximum age for images to keep. Images older than
-	// now - MaxAge are eligible for deletion.
+	// MaxAge is ignored.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="maxAge must not be negative"
 	MaxAge metav1.Duration `json:"maxAge,omitempty"`

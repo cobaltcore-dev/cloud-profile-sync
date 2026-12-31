@@ -62,16 +62,43 @@ spec:
       allowedVersionPatterns:
       - ">=2150.14.0 <2200.0.0" # from 2150.14.0 up to, but not including, 2200.0.0
       - ">=2262.0.0 2262.*"     # OR 2262.x from 2262.0.0 on
-  garbageCollection: # optional, age-based garbage collection of stale versions (OCI only)
-    enabled: true
-    maxAge: 168h
+      classification: # optional, tunes the lifecycle of the versions
+        # stabilizationPeriod withholds versions published less than this long ago
+        # (unless a Shoot already references them). Default: disabled.
+        stabilizationPeriod: 168h
+        # maxSupportedAge is how long a version stays usable. Default: 4320h (6 months).
+        maxSupportedAge: 4320h
 ```
+
+`spec.garbageCollection` is deprecated and ignored; `maxSupportedAge` replaces it.
+
+Every version written into the CloudProfile gets a lifecycle, computed from the
+time it was published (the registry push time for OCI sources, the image creation
+time for Glance) on every reconcile:
+
+```
+expirationDate = publishedAt + stabilizationPeriod + maxSupportedAge
+```
+
+Because it depends only on the publish time, the date is the same on every
+reconcile. Versions are grouped by their major version (for GardenLinux a date,
+such as `1877` or `2150`). Within a major, only the latest version (highest
+minor, then highest patch) is `supported`; all older versions are `deprecated`. Both keep their
+`expirationDate`, so Shoots are migrated when it passes and not before.
+
+Once the `expirationDate` has passed, the version is removed from the
+CloudProfile. If a Shoot still references it, it is kept as `deprecated` with the
+past `expirationDate`, which Gardener treats as expired, and is removed once no
+Shoot uses it any more. (`expired` itself cannot be set as a classification
+unless Gardener's `VersionClassificationLifecycle` feature gate is on, which is
+why the classification stays `deprecated`.)
 
 A version excluded by `config` (blocked, or not matching a non-empty
 `allowedVersionPatterns`) is removed from the CloudProfile. If a Shoot still
 references it, it is kept instead, marked `deprecated` with `expirationDate` set
-to the time of the reconcile, so Gardener treats it as expired and force-migrates
-the Shoots at their next maintenance window.
+to the time of the reconcile that first excluded it, so Gardener treats it as
+expired and force-migrates the Shoots at their next maintenance window. Later
+reconciles keep that first date.
 
 For OCI sources, `config` is also applied to the registry tags *before* their
 manifests are fetched, so tags that would be excluded are never pulled. A tag is
